@@ -3,6 +3,7 @@
 const { Router } = require('express');
 const store = require('../store');
 const mcpService = require('../services/mcpService');
+const { sanitizeHeaders } = require('../services/mcpHeaders');
 
 const router = Router();
 
@@ -13,7 +14,7 @@ router.get('/', (req, res) => {
 
 // POST /api/mcp
 router.post('/', (req, res) => {
-  const { name, url, description, enabled, authToken, skill } = req.body || {};
+  const { name, url, description, enabled, authToken, headers, skill } = req.body || {};
   if (!name || !url) {
     return res.status(400).json({ error: 'name and url are required' });
   }
@@ -29,7 +30,14 @@ router.post('/', (req, res) => {
     return res.status(400).json({ error: `Invalid MCP server URL: ${err.message}` });
   }
 
-  const server = store.createMCPServer({ name, url, description, enabled, authToken, skill });
+  let safeHeaders;
+  try {
+    safeHeaders = sanitizeHeaders(headers);
+  } catch (err) {
+    return res.status(400).json({ error: `Invalid headers: ${err.message}` });
+  }
+
+  const server = store.createMCPServer({ name, url, description, enabled, authToken, headers: safeHeaders, skill });
   res.status(201).json(server);
 });
 
@@ -42,8 +50,21 @@ router.get('/:id', (req, res) => {
 
 // PATCH /api/mcp/:id
 router.patch('/:id', (req, res) => {
+  if (!store.getMCPServer(req.params.id)) {
+    return res.status(404).json({ error: 'Not found' });
+  }
+
+  const updates = { ...(req.body || {}) };
+  if (Object.prototype.hasOwnProperty.call(updates, 'headers')) {
+    try {
+      updates.headers = sanitizeHeaders(updates.headers);
+    } catch (err) {
+      return res.status(400).json({ error: `Invalid headers: ${err.message}` });
+    }
+  }
+
   mcpService.disconnectClient(req.params.id);
-  const updated = store.updateMCPServer(req.params.id, req.body);
+  const updated = store.updateMCPServer(req.params.id, updates);
   if (!updated) return res.status(404).json({ error: 'Not found' });
   res.status(200).json(updated);
 });

@@ -3,6 +3,7 @@
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { StreamableHTTPClientTransport } = require('@modelcontextprotocol/sdk/client/streamableHttp.js');
 const store = require('../store');
+const { buildMCPHeaders } = require('./mcpHeaders');
 const logger = require('../logger');
 
 // Cache of connected MCP clients by server id
@@ -98,14 +99,18 @@ async function getOrConnectClient(serverId) {
 
   const client = new Client({ name: 'HiDestina', version: '1.0.0' });
 
-  // Build transport options with optional Bearer token auth
+  // Build transport options with configured extra headers plus the legacy
+  // Bearer Token fallback. Custom Authorization headers take precedence.
   const transportOpts = {};
-  if (server.authToken) {
-    // Sanitize token to prevent header injection (strip CR/LF characters)
-    const safeToken = server.authToken.replace(/[\r\n]/g, '');
-    transportOpts.requestInit = {
-      headers: { Authorization: `Bearer ${safeToken}` },
-    };
+  let requestHeaders;
+  try {
+    requestHeaders = buildMCPHeaders(server);
+  } catch (err) {
+    throw new Error(`Invalid headers for MCP server "${server.name}": ${err.message}`);
+  }
+  if (Object.keys(requestHeaders).length > 0) {
+    transportOpts.requestInit = { headers: requestHeaders };
+    logger.debug('MCP', `request headers [${Object.keys(requestHeaders).join(', ')}]`);
   }
 
   const urlCandidates = buildMcpUrlCandidates(server.url);

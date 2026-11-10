@@ -72,6 +72,10 @@
     .skill-modal-panel { width: 100%; max-width: 600px; max-height: calc(100vh - 2rem); overflow-y: auto; }
     .skill-content-editor { min-height: 260px; max-height: 45vh; resize: vertical; }
 
+    /* MCP server form — keeps the extra headers editor usable on short screens */
+    .mcp-form-panel { width: 100%; max-width: 448px; max-height: calc(100vh - 2rem); overflow-y: auto; }
+    .mcp-headers-editor { min-height: 78px; max-height: 180px; resize: vertical; }
+
     /* Custom model dropdown: wide enough for full model names */
     .model-dropdown-panel { width: 320px; max-width: min(320px, calc(100vw - 2rem)); }
     .model-toggle-text {
@@ -498,7 +502,7 @@
 
 <!-- MCP Server Modal -->
 <div id="modal-mcp" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 pointer-events-none">
-  <div class="bg-[#1e2536] border border-[#30363d] rounded-2xl shadow-2xl w-full max-w-md pointer-events-auto animate-slide-up">
+  <div class="mcp-form-panel bg-[#1e2536] border border-[#30363d] rounded-2xl shadow-2xl pointer-events-auto animate-slide-up">
     <div class="flex items-center justify-between px-6 py-4 border-b border-[#30363d]">
       <h3 id="modal-mcp-title" class="font-semibold text-white text-lg">Add MCP Server</h3>
       <button onclick="closeModal()" class="text-gray-500 hover:text-white transition-colors text-xl leading-none">×</button>
@@ -524,6 +528,16 @@
         <label class="block text-xs font-semibold text-gray-400 mb-1">Bearer Token</label>
         <input id="mcp-auth-token" type="password" placeholder="Optional auth token for this server"
           class="w-full bg-[#252d3d] border border-[#30363d] rounded-xl px-3 py-2 text-sm text-gray-200 focus:outline-none focus:border-accent transition-colors" />
+      </div>
+      <div>
+        <label for="mcp-headers" class="block text-xs font-semibold text-gray-400 mb-1">Extra Headers</label>
+        <textarea id="mcp-headers" rows="3" spellcheck="false" autocomplete="off"
+          placeholder="X-Jira-Token: your-token&#10;X-Another-Header: value"
+          class="mcp-headers-editor w-full bg-[#252d3d] border border-[#30363d] rounded-xl px-3 py-2 text-xs font-mono text-gray-200 placeholder-gray-600 leading-relaxed focus:outline-none focus:border-accent transition-colors"></textarea>
+        <p class="mt-1 text-[11px] leading-relaxed text-gray-500">
+          One per line: <span class="font-mono">Header-Name: value</span>. A custom
+          <span class="font-mono">Authorization</span> header overrides Bearer Token.
+        </p>
       </div>
       <div class="flex items-center gap-2">
         <input type="checkbox" id="mcp-enabled" checked class="w-4 h-4 rounded accent-accent" />
@@ -1613,12 +1627,50 @@ function renderMCPList() {
   `).join('');
 }
 
+function formatHeadersForEditor(headers) {
+  if (!headers || typeof headers !== 'object') return '';
+  return Object.entries(headers).map(([name, value]) => `${name}: ${value}`).join('\n');
+}
+
+function parseHeadersInput(text) {
+  const headers = {};
+  const canonicalNames = new Map();
+  const lines = String(text || '').split(/\r?\n/);
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+
+    const colon = line.indexOf(':');
+    if (colon <= 0) {
+      throw new Error(`Invalid header on line ${i + 1}: use "Name: value"`);
+    }
+    const name = line.slice(0, colon).trim();
+    const value = line.slice(colon + 1).trim();
+    if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) {
+      throw new Error(`Invalid header name on line ${i + 1}`);
+    }
+    if (/[\r\n\0]/.test(value)) {
+      throw new Error(`Invalid header value on line ${i + 1}`);
+    }
+
+    const lowerName = name.toLowerCase();
+    if (canonicalNames.has(lowerName)) {
+      delete headers[canonicalNames.get(lowerName)];
+    }
+    headers[name] = value;
+    canonicalNames.set(lowerName, name);
+  }
+  return headers;
+}
+
 document.getElementById('btn-add-mcp').onclick = () => {
   document.getElementById('mcp-id').value = '';
   document.getElementById('mcp-name').value = '';
   document.getElementById('mcp-url').value = '';
   document.getElementById('mcp-desc').value = '';
   document.getElementById('mcp-auth-token').value = '';
+  document.getElementById('mcp-headers').value = '';
   document.getElementById('mcp-enabled').checked = true;
   document.getElementById('modal-mcp-title').textContent = 'Add MCP Server';
   openModal('mcp');
@@ -1632,6 +1684,7 @@ async function editMCPServer(id) {
   document.getElementById('mcp-url').value = s.url;
   document.getElementById('mcp-desc').value = s.description || '';
   document.getElementById('mcp-auth-token').value = s.authToken || '';
+  document.getElementById('mcp-headers').value = formatHeadersForEditor(s.headers);
   document.getElementById('mcp-enabled').checked = s.enabled;
   document.getElementById('modal-mcp-title').textContent = 'Edit MCP Server';
   openModal('mcp');
@@ -1737,11 +1790,19 @@ function closeMCPToolsModal() {
 async function saveMCPServer(e) {
   e.preventDefault();
   const id = document.getElementById('mcp-id').value;
+  let headers;
+  try {
+    headers = parseHeadersInput(document.getElementById('mcp-headers').value);
+  } catch (err) {
+    toast(err.message, 'error');
+    return;
+  }
   const payload = {
     name: document.getElementById('mcp-name').value.trim(),
     url: document.getElementById('mcp-url').value.trim(),
     description: document.getElementById('mcp-desc').value.trim(),
     authToken: document.getElementById('mcp-auth-token').value.trim(),
+    headers,
     enabled: document.getElementById('mcp-enabled').checked,
   };
   try {
