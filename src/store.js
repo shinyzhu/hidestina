@@ -32,6 +32,7 @@ function getDefaultStore() {
     llmProviders: [],
     mcpServers: [],
     skills: [],
+    runs: [],
   };
 }
 
@@ -122,6 +123,61 @@ function addMessage(conversationId, { role, content, toolCalls, toolCallId, name
   }
   saveStore();
   return msg;
+}
+
+// ── Runs and events ──────────────────────────────────────────────────────────
+
+function listRuns() {
+  if (!store.runs) store.runs = [];
+  return [...store.runs].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+}
+
+function getRun(id) {
+  if (!store.runs) store.runs = [];
+  return store.runs.find((run) => run.id === id) || null;
+}
+
+function createRun({ conversationId, providerId, model, enabledMcpServers, enabledSkills }) {
+  if (!store.runs) store.runs = [];
+  const now = new Date().toISOString();
+  const run = {
+    id: uuidv4(),
+    conversationId,
+    providerId: providerId || null,
+    model,
+    enabledMcpServers,
+    enabledSkills,
+    status: 'running',
+    events: [],
+    nextEventSequence: 1,
+    createdAt: now,
+    updatedAt: now,
+  };
+  store.runs.push(run);
+  saveStore();
+  return run;
+}
+
+function updateRun(id, updates) {
+  const run = getRun(id);
+  if (!run) return null;
+  Object.assign(run, updates, { updatedAt: new Date().toISOString() });
+  saveStore();
+  return run;
+}
+
+function appendRunEvent(id, event) {
+  const run = getRun(id);
+  if (!run) return null;
+  const storedEvent = {
+    ...event,
+    sequence: run.nextEventSequence++,
+    createdAt: new Date().toISOString(),
+  };
+  run.events.push(storedEvent);
+  run.updatedAt = storedEvent.createdAt;
+  saveStore();
+  return storedEvent;
 }
 
 // ── LLM Providers ─────────────────────────────────────────────────────────────
@@ -262,6 +318,11 @@ module.exports = {
   updateConversation,
   deleteConversation,
   addMessage,
+  listRuns,
+  getRun,
+  createRun,
+  updateRun,
+  appendRunEvent,
   listLLMProviders,
   getLLMProvider,
   createLLMProvider,

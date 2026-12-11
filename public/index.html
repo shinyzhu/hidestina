@@ -640,6 +640,7 @@ let state = {
   attachedFiles: [], // files attached to the next message: [{name, content, size}]
   isStreaming: false,
   streamAbortController: null,
+  currentRunId: null,
 };
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -1031,8 +1032,16 @@ chatInput.addEventListener('keydown', e => {
   }
 });
 
-btnSend.onclick = () => {
+btnSend.onclick = async () => {
   if (state.isStreaming) {
+    if (state.currentRunId) {
+      try {
+        await api('POST', `/runs/${state.currentRunId}/cancel`);
+      } catch (err) {
+        toast(`Failed to cancel run: ${err.message}`, 'error');
+        return;
+      }
+    }
     state.streamAbortController?.abort();
     toast('Generation stopped', 'info');
     return;
@@ -1248,6 +1257,13 @@ async function sendMessage() {
             try { hljs.highlightElement(code); } catch { /* unsupported language */ }
           });
           scrollToBottom();
+        } else if (data.type === 'run_started') {
+          state.currentRunId = data.runId;
+        } else if (data.type === 'assistant_output') {
+          if (data.content) {
+            accumulated = data.content;
+            contentEl.innerHTML = renderMarkdown(accumulated);
+          }
         } else if (data.type === 'round_end') {
           // Keep the text from the completed round above its tool cards and
           // start a fresh text block for the next round.
@@ -1288,6 +1304,22 @@ async function sendMessage() {
             if (chevron) { chevron.classList.remove('open'); }
           }
           scrollToBottom();
+        } else if (data.type === 'approval_required') {
+          const tcEl = transcriptEl.querySelector(`[data-tcid="${data.toolCall.id}"]`);
+          if (tcEl) {
+            const resultArea = tcEl.querySelector('.tool-result-area');
+            const approvalEl = document.createElement('div');
+            approvalEl.className = 'mt-2 rounded-lg border border-yellow-500/40 bg-yellow-900/20 p-2';
+            approvalEl.innerHTML = `
+              <div class="text-yellow-400 font-semibold">Approval required</div>
+              <div class="mt-1 text-[11px] text-gray-400">This ${escapeHtml(data.toolCall.risk || 'write')} operation may have external side effects.</div>
+              <div class="mt-2 flex gap-2">
+                <button type="button" class="rounded-lg bg-green-700 px-2 py-1 text-white" onclick="resolveToolApproval('${escapeHtml(data.toolCall.id)}', true)">Approve</button>
+                <button type="button" class="rounded-lg bg-red-700 px-2 py-1 text-white" onclick="resolveToolApproval('${escapeHtml(data.toolCall.id)}', false)">Reject</button>
+              </div>`;
+            resultArea.appendChild(approvalEl);
+          }
+          scrollToBottom();
         } else if (data.type === 'done') {
           const hasText = [...transcriptEl.querySelectorAll('.assistant-text')]
             .some(el => el.textContent.trim());
@@ -1306,7 +1338,7 @@ async function sendMessage() {
             state.currentMessages = fullConv.messages || [];
             updateContextIndicator(state.currentMessages);
           } catch { /* Context indicator is non-critical; ignore fetch failures */ }
-        } else if (data.type === 'error') {
+        } else if (data.type === 'error' || data.type === 'interrupted') {
           throw new Error(data.error);
         }
       }
@@ -1328,9 +1360,24 @@ async function sendMessage() {
     typingEl.classList.add('hidden');
     if (state.streamAbortController === streamAbortController) {
       state.streamAbortController = null;
+      state.currentRunId = null;
       setStreamingState(false);
     }
+
     scrollToBottom();
+  }
+}
+
+async function resolveToolApproval(toolCallId, approved) {
+  if (!state.currentRunId) return;
+  try {
+    document.querySelectorAll(`[data-tcid="${toolCallId}"] button`).forEach(button => {
+      button.disabled = true;
+    });
+    await api('POST', `/runs/${state.currentRunId}/approvals/${encodeURIComponent(toolCallId)}`, { approved });
+    toast(approved ? 'Tool approved' : 'Tool rejected', 'info');
+  } catch (err) {
+    toast(err.message, 'error');
   }
 }
 

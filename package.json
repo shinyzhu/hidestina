@@ -6,6 +6,7 @@
 	"scripts": {
 		"start": "node src/server.js",
 		"dev": "node --watch src/server.js",
+		"test": "node --test",
 		"build:css": "tailwindcss --input src/css/input.css --output public/js/tailwind.css --content public/index.html --minify",
 		"build": "npm run build:css"
 	},

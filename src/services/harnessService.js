@@ -1,0 +1,341 @@
+'use strict';
+
+const { EventEmitter } = require('events');
+const { createHash } = require('crypto');
+const store = require('../store');
+const llmService = require('./llmService');
+const mcpService = require('./mcpService');
+const { buildMessages, resolveActiveSkills } = require('./contextService');
+const { evaluateToolCall } = require('./policyService');
+const logger = require('../logger');
+
+const MAX_ROUNDS = 10;
+const MAX_TOOL_TIMEOUT_MS = 60 * 1000;
+const APPROVAL_TIMEOUT_MS = 5 * 60 * 1000;
+const activeRuns = new Map();
+const pendingApprovals = new Map();
+const runEvents = new EventEmitter();
+runEvents.setMaxListeners(1000);
+
+function emitRunEvent(runId, event, { persist = true } = {}) {
+  const storedEvent = persist ? store.appendRunEvent(runId, event) : {
+    ...event,
+    sequence: store.getRun(runId)?.nextEventSequence || 0,
+    createdAt: new Date().toISOString(),
+  };
+  runEvents.emit(runId, storedEvent);
+  return storedEvent;
+}
+
+function subscribe(runId, afterSequence, listener) {
+  const run = store.getRun(runId);
+  if (!run) throw new Error(`Run "${runId}" not found`);
+
+  const replay = run.events.filter((event) => event.sequence > afterSequence);
+  for (const event of replay) listener(event);
+
+  const onEvent = (event) => {
+    if (event.sequence > afterSequence) listener(event);
+  };
+  if (activeRuns.has(runId)) runEvents.on(runId, onEvent);
+
+  return () => runEvents.off(runId, onEvent);
+}
+
+function createLinkedAbortController(parentSignal) {
+  const controller = new AbortController();
+  if (parentSignal) {
+    const abort = () => controller.abort(parentSignal.reason);
+    if (parentSignal.aborted) abort();
+    else parentSignal.addEventListener('abort', abort, { once: true });
+  }
+  return controller;
+}
+
+function withTimeout(parentSignal, timeoutMs) {
+  const controller = createLinkedAbortController(parentSignal);
+  const timeout = setTimeout(() => {
+    controller.abort(new Error(`Tool call timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+  if (controller.signal.aborted) clearTimeout(timeout);
+  else controller.signal.addEventListener('abort', () => clearTimeout(timeout), { once: true });
+  return controller;
+}
+
+async function waitForApproval(runId, toolCall) {
+  const approval = evaluateToolCall(toolCall.function.name);
+  if (!approval.requiresApproval) return true;
+
+  store.updateRun(runId, { status: 'waiting_approval' });
+  emitRunEvent(runId, {
+    type: 'approval_required',
+    toolCall: {
+      id: toolCall.id,
+      name: toolCall.function.name,
+      arguments: toolCall.function.arguments,
+      risk: approval.risk,
+    },
+  });
+
+  const decision = await new Promise((resolve) => {
+    const timeout = setTimeout(() => {
+      pendingApprovals.delete(toolCall.id);
+      resolve(false);
+    }, APPROVAL_TIMEOUT_MS);
+    pendingApprovals.set(toolCall.id, { runId, resolve, timeout });
+  });
+
+  if (store.getRun(runId)?.status === 'waiting_approval') {
+    store.updateRun(runId, { status: 'running' });
+  }
+  emitRunEvent(runId, {
+    type: 'approval_resolved',
+    toolCallId: toolCall.id,
+    approved: decision,
+  });
+  return decision;
+}
+
+function resolveApproval(runId, toolCallId, approved) {
+  const pending = pendingApprovals.get(toolCallId);
+  if (!pending || pending.runId !== runId) return null;
+  clearTimeout(pending.timeout);
+  pendingApprovals.delete(toolCallId);
+  pending.resolve(Boolean(approved));
+  return store.getRun(pending.runId);
+}
+
+async function executeRun(runId, request, conversation, files) {
+  const active = activeRuns.get(runId);
+  if (!active) return;
+
+  const {
+    providerId,
+    model,
+    useTools,
+    enabledMcpServers,
+    options = {},
+  } = request;
+  const signal = active.controller.signal;
+  let completed = false;
+
+  try {
+    const effectiveSelection = Array.isArray(enabledMcpServers)
+      ? enabledMcpServers
+      : conversation.enabledMcpServers;
+    const activeSkills = resolveActiveSkills(request.enabledSkills ?? conversation.enabledSkills);
+    const messages = buildMessages(conversation, files, activeSkills);
+
+    let openaiTools = [];
+    let toolToServer = {};
+    if (useTools) {
+      try {
+        ({ openaiTools, toolToServer } = await mcpService.getAllEnabledTools(
+          Array.isArray(effectiveSelection) ? effectiveSelection : undefined,
+          { signal }
+        ));
+      } catch (err) {
+        if (signal.aborted) throw err;
+        emitRunEvent(runId, { type: 'warning', message: `Tools unavailable: ${err.message}` });
+      }
+    }
+
+    for (let round = 0; round < MAX_ROUNDS; round++) {
+      if (signal.aborted) break;
+      let assistantMessage = null;
+
+      await llmService.streamCompletion({
+        providerId,
+        model,
+        messages,
+        tools: round === MAX_ROUNDS - 1 ? [] : openaiTools,
+        options,
+        signal,
+        onChunk: (content) => emitRunEvent(runId, { type: 'delta', content }, { persist: false }),
+        onDone: (message) => {
+          assistantMessage = message;
+        },
+      });
+
+      if (!assistantMessage || signal.aborted) break;
+      const assistantContent = typeof assistantMessage.content === 'string'
+        ? assistantMessage.content
+        : '';
+      const toolCalls = assistantMessage.toolCalls || [];
+      emitRunEvent(runId, {
+        type: 'assistant_output',
+        content: assistantContent,
+        toolCalls,
+      });
+
+      if (toolCalls.length === 0) {
+        const finalContent = assistantContent.trim()
+          ? assistantContent
+          : 'The model returned an empty response. Please try again or rephrase your request.';
+        store.addMessage(conversation.id, { role: 'assistant', content: finalContent });
+        store.updateRun(runId, { status: 'completed', completedAt: new Date().toISOString() });
+        emitRunEvent(runId, { type: 'done', message: { role: 'assistant', content: finalContent } });
+        completed = true;
+        break;
+      }
+
+      const persistedToolCalls = toolCalls.map((toolCall) => ({
+        id: toolCall.id,
+        type: 'function',
+        function: {
+          name: toolCall.function.name,
+          arguments: toolCall.function.arguments,
+        },
+      }));
+      store.addMessage(conversation.id, {
+        role: 'assistant',
+        content: assistantContent,
+        toolCalls: persistedToolCalls,
+      });
+      messages.push({
+        role: 'assistant',
+        content: assistantContent,
+        tool_calls: persistedToolCalls,
+      });
+
+      for (const toolCall of toolCalls) {
+        if (signal.aborted) break;
+        emitRunEvent(runId, {
+          type: 'tool_call',
+          toolCall: {
+            id: toolCall.id,
+            name: toolCall.function.name,
+            arguments: toolCall.function.arguments,
+          },
+        });
+
+        let result;
+        const approved = await waitForApproval(runId, toolCall);
+        if (!approved) {
+          result = { error: 'Tool call was not approved.' };
+        } else {
+          const toolController = withTimeout(signal, MAX_TOOL_TIMEOUT_MS);
+          result = await mcpService.executeToolCall(
+            toolCall.function.name,
+            toolCall.function.arguments,
+            toolToServer,
+            { signal: toolController.signal }
+          );
+        }
+
+        emitRunEvent(runId, { type: 'tool_result', toolCallId: toolCall.id, result });
+        const resultContent = typeof result === 'string' ? result : JSON.stringify(result);
+        store.addMessage(conversation.id, {
+          role: 'tool',
+          content: resultContent,
+          toolCallId: toolCall.id,
+          name: toolCall.function.name,
+        });
+        messages.push({
+          role: 'tool',
+          tool_call_id: toolCall.id,
+          name: toolCall.function.name,
+          content: resultContent,
+        });
+      }
+
+      emitRunEvent(runId, { type: 'round_end' });
+    }
+
+    if (!completed && !signal.aborted) {
+      const notice = 'The assistant reached the maximum number of tool-call rounds without producing a final answer.';
+      store.addMessage(conversation.id, { role: 'assistant', content: notice });
+      store.updateRun(runId, { status: 'completed', completedAt: new Date().toISOString() });
+      emitRunEvent(runId, { type: 'delta', content: notice });
+      emitRunEvent(runId, { type: 'done', message: { role: 'assistant', content: notice } });
+    }
+  } catch (err) {
+    if (signal.aborted) {
+      const run = store.getRun(runId);
+      if (run?.status !== 'cancelled') {
+        store.updateRun(runId, { status: 'cancelled', completedAt: new Date().toISOString() });
+        emitRunEvent(runId, { type: 'cancelled' });
+      }
+    } else {
+      logger.error('HARNESS', `run failed [${runId}]`, err.message);
+      store.updateRun(runId, { status: 'failed', error: err.message, completedAt: new Date().toISOString() });
+      emitRunEvent(runId, { type: 'error', error: err.message });
+    }
+  } finally {
+    activeRuns.delete(runId);
+  }
+}
+
+function startRun(request, conversation, files) {
+  const activeSkills = resolveActiveSkills(request.enabledSkills ?? conversation.enabledSkills);
+  const appliedSkills = activeSkills.map((skill) => ({
+    id: skill.id,
+    name: skill.name,
+    contentHash: createHash('sha256').update(skill.content).digest('hex').slice(0, 12),
+  }));
+  const userMessage = store.addMessage(conversation.id, {
+    role: 'user',
+    content: request.message || '',
+    files: files.length > 0 ? files.map(({ name }) => ({ name })) : undefined,
+    appliedSkills,
+  });
+
+  const run = store.createRun({
+    conversationId: conversation.id,
+    providerId: request.providerId,
+    model: request.model,
+    enabledMcpServers: request.enabledMcpServers,
+    enabledSkills: request.enabledSkills,
+  });
+  emitRunEvent(run.id, {
+    type: 'run_started',
+    runId: run.id,
+    conversationId: conversation.id,
+    userMessageId: userMessage?.id,
+  });
+  activeRuns.set(run.id, { controller: new AbortController(), startedAt: Date.now() });
+  setImmediate(() => executeRun(run.id, request, conversation, files));
+  return run;
+}
+
+function cancelRun(runId) {
+  const run = store.getRun(runId);
+  if (!run) return null;
+  const active = activeRuns.get(runId);
+  if (active) active.controller.abort();
+  if (!['completed', 'failed', 'cancelled'].includes(run.status)) {
+    store.updateRun(runId, { status: 'cancelled', completedAt: new Date().toISOString() });
+    emitRunEvent(runId, { type: 'cancelled' });
+  }
+  for (const [toolCallId, pending] of pendingApprovals) {
+    if (pending.runId === runId) {
+      clearTimeout(pending.timeout);
+      pendingApprovals.delete(toolCallId);
+      pending.resolve(false);
+    }
+  }
+  return store.getRun(runId);
+}
+
+function recoverInterruptedRuns() {
+  for (const run of store.listRuns()) {
+    if (!['running', 'waiting_approval'].includes(run.status)) continue;
+    store.updateRun(run.id, {
+      status: 'interrupted',
+      error: 'Run interrupted by server restart.',
+      completedAt: new Date().toISOString(),
+    });
+    store.appendRunEvent(run.id, {
+      type: 'interrupted',
+      error: 'Run interrupted by server restart.',
+    });
+  }
+}
+
+module.exports = {
+  startRun,
+  subscribe,
+  cancelRun,
+  resolveApproval,
+  recoverInterruptedRuns,
+};
