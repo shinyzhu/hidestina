@@ -279,6 +279,7 @@ function startRun(request, conversation, files) {
     files: files.length > 0 ? files.map(({ name }) => ({ name })) : undefined,
     appliedSkills,
   });
+  const persistedConversation = store.getConversation(conversation.id) || conversation;
 
   const run = store.createRun({
     conversationId: conversation.id,
@@ -294,7 +295,7 @@ function startRun(request, conversation, files) {
     userMessageId: userMessage?.id,
   });
   activeRuns.set(run.id, { controller: new AbortController(), startedAt: Date.now() });
-  setImmediate(() => executeRun(run.id, request, conversation, files));
+  setImmediate(() => executeRun(run.id, request, persistedConversation, files));
   return run;
 }
 

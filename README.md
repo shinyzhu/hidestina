@@ -72,7 +72,7 @@ Skills are injected as a `system` message before the conversation history whenev
 HiDestina/
 ├── src/
 │   ├── server.js              # Express entry point
-│   ├── store.js               # JSON file-backed store
+│   ├── store.js               # SQLite-backed transactional store
 │   ├── routes/
 │   │   ├── chat.js            # Streaming chat + agentic tool loop
 │   │   ├── runs.js            # Run inspection, approval, and cancellation
@@ -89,7 +89,8 @@ HiDestina/
 ├── public/
 │   └── index.html             # Single-page chat UI
 └── data/
-    └── store.json             # Persisted data (auto-created)
+    ├── hidestina.db           # SQLite database (auto-created)
+    └── store.json             # Legacy data, imported once when present
 ```
 
 ## Development
@@ -97,6 +98,10 @@ HiDestina/
 ```bash
 npm run dev   # auto-restarts on file changes (uses node --watch)
 ```
+
+Application data is stored in `data/hidestina.db`. On first startup, an
+existing `data/store.json` is imported transactionally and left in place as a
+recovery backup. Set `HIDESTINA_DB_PATH` to use a different database location.
 
 ## Harness API
 

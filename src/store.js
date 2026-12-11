@@ -2,51 +2,108 @@
 
 const fs = require('fs');
 const path = require('path');
+const { DatabaseSync } = require('node:sqlite');
 const { v4: uuidv4 } = require('uuid');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
-const STORE_FILE = path.join(DATA_DIR, 'store.json');
+const DATABASE_FILE = process.env.HIDESTINA_DB_PATH
+  ? path.resolve(process.env.HIDESTINA_DB_PATH)
+  : path.join(DATA_DIR, 'hidestina.db');
+const LEGACY_STORE_FILE = path.join(DATA_DIR, 'store.json');
+const COLLECTIONS = ['conversations', 'llmProviders', 'mcpServers', 'skills', 'runs'];
 
-function ensureDataDir() {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
+fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(path.dirname(DATABASE_FILE), { recursive: true });
+
+const db = new DatabaseSync(DATABASE_FILE);
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
+  PRAGMA synchronous = NORMAL;
+  PRAGMA busy_timeout = 5000;
+
+  CREATE TABLE IF NOT EXISTS entities (
+    collection TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY (collection, id)
+  );
+
+  CREATE INDEX IF NOT EXISTS entities_collection_idx ON entities(collection);
+
+  CREATE TABLE IF NOT EXISTS metadata (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+`);
+
+const statements = {
+  getMeta: db.prepare('SELECT value FROM metadata WHERE key = ?'),
+  setMeta: db.prepare('INSERT INTO metadata(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'),
+  list: db.prepare('SELECT data FROM entities WHERE collection = ?'),
+  get: db.prepare('SELECT data FROM entities WHERE collection = ? AND id = ?'),
+  put: db.prepare('INSERT INTO entities(collection, id, data) VALUES (?, ?, ?) ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data'),
+  delete: db.prepare('DELETE FROM entities WHERE collection = ? AND id = ?'),
+};
+
+function parseEntity(row) {
+  return row ? JSON.parse(row.data) : null;
 }
 
-function loadStore() {
-  ensureDataDir();
-  if (!fs.existsSync(STORE_FILE)) {
-    return getDefaultStore();
+function listEntities(collection) {
+  return statements.list.all(collection).map(parseEntity);
+}
+
+function getEntity(collection, id) {
+  return parseEntity(statements.get.get(collection, id));
+}
+
+function saveEntity(collection, entity) {
+  statements.put.run(collection, entity.id, JSON.stringify(entity));
+  return entity;
+}
+
+function deleteEntity(collection, id) {
+  return statements.delete.run(collection, id).changes > 0;
+}
+
+function migrateLegacyStore() {
+  if (statements.getMeta.get('legacy_json_migrated')) return;
+  if (!fs.existsSync(LEGACY_STORE_FILE)) {
+    statements.setMeta.run('legacy_json_migrated', new Date().toISOString());
+    return;
   }
+
+  let legacy;
   try {
-    const raw = fs.readFileSync(STORE_FILE, 'utf8');
-    return JSON.parse(raw);
-  } catch {
-    return getDefaultStore();
+    legacy = JSON.parse(fs.readFileSync(LEGACY_STORE_FILE, 'utf8'));
+  } catch (err) {
+    throw new Error(`Cannot migrate legacy store.json: ${err.message}`);
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const collection of COLLECTIONS) {
+      for (const entity of Array.isArray(legacy[collection]) ? legacy[collection] : []) {
+        if (entity && typeof entity.id === 'string') {
+          saveEntity(collection, entity);
+        }
+      }
+    }
+    statements.setMeta.run('legacy_json_migrated', new Date().toISOString());
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
   }
 }
 
-function getDefaultStore() {
-  return {
-    conversations: [],
-    llmProviders: [],
-    mcpServers: [],
-    skills: [],
-    runs: [],
-  };
-}
-
-let store = loadStore();
-
-function saveStore() {
-  ensureDataDir();
-  fs.writeFileSync(STORE_FILE, JSON.stringify(store, null, 2), 'utf8');
-}
+migrateLegacyStore();
 
 // ── Conversations ─────────────────────────────────────────────────────────────
 
 function listConversations() {
-  return store.conversations
+  return listEntities('conversations')
     .map(({ id, title, model, providerId, enabledMcpServers, enabledSkills, createdAt, updatedAt, messageCount }) => ({
       id,
       title,
@@ -62,12 +119,12 @@ function listConversations() {
 }
 
 function getConversation(id) {
-  return store.conversations.find((c) => c.id === id) || null;
+  return getEntity('conversations', id);
 }
 
 function createConversation({ title = 'New Chat', model = '', providerId = '', enabledMcpServers = null, enabledSkills = null } = {}) {
   const now = new Date().toISOString();
-  const conv = {
+  return saveEntity('conversations', {
     id: uuidv4(),
     title,
     model,
@@ -78,69 +135,58 @@ function createConversation({ title = 'New Chat', model = '', providerId = '', e
     messageCount: 0,
     createdAt: now,
     updatedAt: now,
-  };
-  store.conversations.push(conv);
-  saveStore();
-  return conv;
+  });
 }
 
 function updateConversation(id, updates) {
-  const conv = store.conversations.find((c) => c.id === id);
-  if (!conv) return null;
-  Object.assign(conv, updates, { updatedAt: new Date().toISOString() });
-  saveStore();
-  return conv;
+  const conversation = getConversation(id);
+  if (!conversation) return null;
+  Object.assign(conversation, updates, { updatedAt: new Date().toISOString() });
+  return saveEntity('conversations', conversation);
 }
 
 function deleteConversation(id) {
-  const idx = store.conversations.findIndex((c) => c.id === id);
-  if (idx === -1) return false;
-  store.conversations.splice(idx, 1);
-  saveStore();
-  return true;
+  return deleteEntity('conversations', id);
 }
 
 function addMessage(conversationId, { role, content, toolCalls, toolCallId, name, files, appliedSkills }) {
-  const conv = store.conversations.find((c) => c.id === conversationId);
-  if (!conv) return null;
-  const msg = {
+  const conversation = getConversation(conversationId);
+  if (!conversation) return null;
+  const message = {
     id: uuidv4(),
     role,
     content: content ?? null,
     createdAt: new Date().toISOString(),
   };
-  if (toolCalls) msg.toolCalls = toolCalls;
-  if (toolCallId) msg.toolCallId = toolCallId;
-  if (name) msg.name = name;
-  if (files && files.length > 0) msg.files = files;
-  if (appliedSkills && appliedSkills.length > 0) msg.appliedSkills = appliedSkills;
-  conv.messages.push(msg);
-  conv.messageCount = conv.messages.length;
-  conv.updatedAt = new Date().toISOString();
-  // Auto-title from first user message
-  if (conv.messages.filter((m) => m.role === 'user').length === 1 && role === 'user') {
-    conv.title = (content || '').slice(0, 60) || 'New Chat';
+  if (toolCalls) message.toolCalls = toolCalls;
+  if (toolCallId) message.toolCallId = toolCallId;
+  if (name) message.name = name;
+  if (files && files.length > 0) message.files = files;
+  if (appliedSkills && appliedSkills.length > 0) message.appliedSkills = appliedSkills;
+  conversation.messages.push(message);
+  conversation.messageCount = conversation.messages.length;
+  conversation.updatedAt = new Date().toISOString();
+  if (conversation.messages.filter((item) => item.role === 'user').length === 1 && role === 'user') {
+    conversation.title = (content || '').slice(0, 60) || 'New Chat';
   }
-  saveStore();
-  return msg;
+  saveEntity('conversations', conversation);
+  return message;
 }
 
 // ── Runs and events ──────────────────────────────────────────────────────────
 
 function listRuns() {
-  if (!store.runs) store.runs = [];
-  return [...store.runs].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  return listEntities('runs')
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
 }
 
 function getRun(id) {
-  if (!store.runs) store.runs = [];
-  return store.runs.find((run) => run.id === id) || null;
+  return getEntity('runs', id);
 }
 
 function createRun({ conversationId, providerId, model, enabledMcpServers, enabledSkills }) {
-  if (!store.runs) store.runs = [];
   const now = new Date().toISOString();
-  const run = {
+  return saveEntity('runs', {
     id: uuidv4(),
     conversationId,
     providerId: providerId || null,
@@ -152,18 +198,14 @@ function createRun({ conversationId, providerId, model, enabledMcpServers, enabl
     nextEventSequence: 1,
     createdAt: now,
     updatedAt: now,
-  };
-  store.runs.push(run);
-  saveStore();
-  return run;
+  });
 }
 
 function updateRun(id, updates) {
   const run = getRun(id);
   if (!run) return null;
   Object.assign(run, updates, { updatedAt: new Date().toISOString() });
-  saveStore();
-  return run;
+  return saveEntity('runs', run);
 }
 
 function appendRunEvent(id, event) {
@@ -176,22 +218,22 @@ function appendRunEvent(id, event) {
   };
   run.events.push(storedEvent);
   run.updatedAt = storedEvent.createdAt;
-  saveStore();
+  saveEntity('runs', run);
   return storedEvent;
 }
 
 // ── LLM Providers ─────────────────────────────────────────────────────────────
 
 function listLLMProviders() {
-  return store.llmProviders;
+  return listEntities('llmProviders');
 }
 
 function getLLMProvider(id) {
-  return store.llmProviders.find((p) => p.id === id) || null;
+  return getEntity('llmProviders', id);
 }
 
 function createLLMProvider({ name, baseURL, apiKey = '', model = '', description = '', contextLength = 0 }) {
-  const provider = {
+  return saveEntity('llmProviders', {
     id: uuidv4(),
     name,
     baseURL,
@@ -200,40 +242,32 @@ function createLLMProvider({ name, baseURL, apiKey = '', model = '', description
     description,
     contextLength,
     createdAt: new Date().toISOString(),
-  };
-  store.llmProviders.push(provider);
-  saveStore();
-  return provider;
+  });
 }
 
 function updateLLMProvider(id, updates) {
-  const provider = store.llmProviders.find((p) => p.id === id);
+  const provider = getLLMProvider(id);
   if (!provider) return null;
   Object.assign(provider, updates);
-  saveStore();
-  return provider;
+  return saveEntity('llmProviders', provider);
 }
 
 function deleteLLMProvider(id) {
-  const idx = store.llmProviders.findIndex((p) => p.id === id);
-  if (idx === -1) return false;
-  store.llmProviders.splice(idx, 1);
-  saveStore();
-  return true;
+  return deleteEntity('llmProviders', id);
 }
 
-// ── MCP Servers ───────────────────────────────────────────────────────────────
+// ── MCP Servers ─────────────────────────────────────────────────────────────────
 
 function listMCPServers() {
-  return store.mcpServers;
+  return listEntities('mcpServers');
 }
 
 function getMCPServer(id) {
-  return store.mcpServers.find((s) => s.id === id) || null;
+  return getEntity('mcpServers', id);
 }
 
 function createMCPServer({ name, url, description = '', enabled = true, authToken = '', headers = {}, skill = '' }) {
-  const server = {
+  return saveEntity('mcpServers', {
     id: uuidv4(),
     name,
     url,
@@ -244,71 +278,50 @@ function createMCPServer({ name, url, description = '', enabled = true, authToke
     skill,
     tools: [],
     createdAt: new Date().toISOString(),
-  };
-  store.mcpServers.push(server);
-  saveStore();
-  return server;
+  });
 }
 
 function updateMCPServer(id, updates) {
-  const server = store.mcpServers.find((s) => s.id === id);
+  const server = getMCPServer(id);
   if (!server) return null;
   Object.assign(server, updates);
-  saveStore();
-  return server;
+  return saveEntity('mcpServers', server);
 }
 
 function deleteMCPServer(id) {
-  const idx = store.mcpServers.findIndex((s) => s.id === id);
-  if (idx === -1) return false;
-  store.mcpServers.splice(idx, 1);
-  saveStore();
-  return true;
+  return deleteEntity('mcpServers', id);
 }
 
 // ── Skills ────────────────────────────────────────────────────────────────────
 
 function listSkills() {
-  if (!store.skills) store.skills = [];
-  return store.skills;
+  return listEntities('skills');
 }
 
 function getSkill(id) {
-  if (!store.skills) store.skills = [];
-  return store.skills.find((s) => s.id === id) || null;
+  return getEntity('skills', id);
 }
 
 function createSkill({ name, content = '', description = '', enabled = true }) {
-  if (!store.skills) store.skills = [];
-  const skill = {
+  return saveEntity('skills', {
     id: uuidv4(),
     name,
     content,
     description,
     enabled,
     createdAt: new Date().toISOString(),
-  };
-  store.skills.push(skill);
-  saveStore();
-  return skill;
+  });
 }
 
 function updateSkill(id, updates) {
-  if (!store.skills) store.skills = [];
-  const skill = store.skills.find((s) => s.id === id);
+  const skill = getSkill(id);
   if (!skill) return null;
   Object.assign(skill, updates);
-  saveStore();
-  return skill;
+  return saveEntity('skills', skill);
 }
 
 function deleteSkill(id) {
-  if (!store.skills) store.skills = [];
-  const idx = store.skills.findIndex((s) => s.id === id);
-  if (idx === -1) return false;
-  store.skills.splice(idx, 1);
-  saveStore();
-  return true;
+  return deleteEntity('skills', id);
 }
 
 module.exports = {
