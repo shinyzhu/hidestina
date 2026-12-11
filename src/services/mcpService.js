@@ -10,6 +10,48 @@ const logger = require('../logger');
 const clientCache = new Map();
 const MAX_TOOL_NAME_LENGTH = 64;
 
+function createAbortError() {
+  const error = new Error('The operation was aborted');
+  error.name = 'AbortError';
+  return error;
+}
+
+function throwIfAborted(signal) {
+  if (!signal?.aborted) return;
+  throw signal.reason instanceof Error ? signal.reason : createAbortError();
+}
+
+async function connectWithSignal(client, transport, signal) {
+  if (!signal) return client.connect(transport);
+  throwIfAborted(signal);
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      client.close().catch(() => {});
+      reject(signal.reason instanceof Error ? signal.reason : createAbortError());
+    };
+
+    signal.addEventListener('abort', onAbort, { once: true });
+    client.connect(transport).then(
+      () => {
+        signal.removeEventListener('abort', onAbort);
+        if (settled) return;
+        settled = true;
+        resolve();
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        if (settled) return;
+        settled = true;
+        reject(err);
+      }
+    );
+  });
+}
+
 function sanitizeToolNameSegment(value, fallback) {
   const sanitized = String(value || '')
     .trim()
@@ -85,7 +127,8 @@ function buildMcpUrlCandidates(rawUrl) {
   return [...candidates];
 }
 
-async function getOrConnectClient(serverId) {
+async function getOrConnectClient(serverId, { signal } = {}) {
+  throwIfAborted(signal);
   if (clientCache.has(serverId)) {
     logger.debug('MCP', `using cached client [${serverId}]`);
     return clientCache.get(serverId);
@@ -120,12 +163,14 @@ async function getOrConnectClient(serverId) {
     try {
       const url = new URL(candidateUrl);
       const transport = new StreamableHTTPClientTransport(url, transportOpts);
-      await client.connect(transport);
+      await connectWithSignal(client, transport, signal);
+      throwIfAborted(signal);
       clientCache.set(serverId, client);
       client.onclose = () => clientCache.delete(serverId);
       logger.info('MCP', `connected to "${server.name}" [${serverId}]`);
       return client;
     } catch (err) {
+      if (signal?.aborted) throw err;
       failures.push(`streamable:${candidateUrl} -> ${err && err.message ? err.message : String(err)}`);
     }
   }
@@ -147,9 +192,9 @@ function disconnectClient(serverId) {
  * List tools from a single MCP server.
  * Updates the persisted tool list in the store.
  */
-async function listTools(serverId) {
-  const client = await getOrConnectClient(serverId);
-  const { tools } = await client.listTools();
+async function listTools(serverId, { signal } = {}) {
+  const client = await getOrConnectClient(serverId, { signal });
+  const { tools } = await client.listTools(undefined, { signal });
 
   logger.debug('MCP', `found ${tools.length} tools [${serverId}]`, tools.map((t) => t.name));
 
@@ -162,10 +207,14 @@ async function listTools(serverId) {
 /**
  * Call a tool on a specific MCP server.
  */
-async function callTool(serverId, toolName, args) {
+async function callTool(serverId, toolName, args, { signal } = {}) {
   logger.toolCall(toolName, args);
-  const client = await getOrConnectClient(serverId);
-  const result = await client.callTool({ name: toolName, arguments: args });
+  const client = await getOrConnectClient(serverId, { signal });
+  const result = await client.callTool(
+    { name: toolName, arguments: args },
+    undefined,
+    { signal }
+  );
   logger.toolResult(toolName, result, true);
   return result;
 }
@@ -175,7 +224,7 @@ async function callTool(serverId, toolName, args) {
  * If serverIds is provided (array), only those servers are used; otherwise all enabled servers.
  * Returns { openaiTools, toolToServer } where toolToServer maps tool name -> { serverId, toolName }.
  */
-async function getAllEnabledTools(serverIds) {
+async function getAllEnabledTools(serverIds, { signal } = {}) {
   let servers;
   if (Array.isArray(serverIds)) {
     servers = serverIds
@@ -189,7 +238,7 @@ async function getAllEnabledTools(serverIds) {
   const usedToolNames = new Set();
 
   const toolResults = await Promise.allSettled(
-    servers.map(async (server) => ({ server, tools: await listTools(server.id) }))
+    servers.map(async (server) => ({ server, tools: await listTools(server.id, { signal }) }))
   );
 
   for (const result of toolResults) {
@@ -219,7 +268,7 @@ async function getAllEnabledTools(serverIds) {
  * Execute a tool call returned by the LLM.
  * The tool name is a provider-safe alias generated for the current request.
  */
-async function executeToolCall(qualifiedName, argsJson, toolToServer) {
+async function executeToolCall(qualifiedName, argsJson, toolToServer, { signal } = {}) {
   const mapping = toolToServer[qualifiedName];
   if (!mapping) {
     logger.warn('MCP', `unknown tool called`, qualifiedName);
@@ -234,9 +283,10 @@ async function executeToolCall(qualifiedName, argsJson, toolToServer) {
   }
 
   try {
-    const result = await callTool(mapping.serverId, mapping.toolName, args);
+    const result = await callTool(mapping.serverId, mapping.toolName, args, { signal });
     return result;
   } catch (err) {
+    if (signal?.aborted) throw err;
     logger.error('MCP', `tool execution failed [${qualifiedName}]`, err.message);
     return { error: err.message };
   }

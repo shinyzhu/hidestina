@@ -23,6 +23,8 @@ const router = Router();
  */
 router.post('/:conversationId', async (req, res) => {
   const { conversationId } = req.params;
+  const abortController = new AbortController();
+  const { signal } = abortController;
   logger.info('CHAT', `started [${conversationId}]`);
 
   const conv = store.getConversation(conversationId);
@@ -86,7 +88,14 @@ router.post('/:conversationId', async (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders();
 
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+    }
+  });
+
   function send(obj) {
+    if (signal.aborted || res.destroyed || res.writableEnded) return;
     res.write(`data: ${JSON.stringify(obj)}\n\n`);
   }
 
@@ -121,9 +130,11 @@ router.post('/:conversationId', async (req, res) => {
     if (useTools) {
       try {
         ({ openaiTools, toolToServer } = await mcpService.getAllEnabledTools(
-          Array.isArray(effectiveMcpServers) ? effectiveMcpServers : undefined
+          Array.isArray(effectiveMcpServers) ? effectiveMcpServers : undefined,
+          { signal }
         ));
-      } catch {
+      } catch (err) {
+        if (signal.aborted) throw err;
         // Tools unavailable, continue without them
       }
     }
@@ -156,6 +167,7 @@ router.post('/:conversationId', async (req, res) => {
     const MAX_ROUNDS_NOTICE = 'The assistant reached the maximum number of tool-call rounds without producing a final answer. Please refine your request or check the tool results above.';
 
     for (let round = 0; round < MAX_ROUNDS; round++) {
+      if (signal.aborted) break;
       let done = false;
       const isLastRound = round === MAX_ROUNDS - 1;
 
@@ -165,6 +177,7 @@ router.post('/:conversationId', async (req, res) => {
         messages,
         tools: isLastRound ? [] : openaiTools,
         options,
+        signal,
         onChunk: (text) => send({ type: 'delta', content: text }),
         onDone: (msg) => {
           assistantMessage = msg;
@@ -218,13 +231,15 @@ router.post('/:conversationId', async (req, res) => {
 
       // Send tool call events and execute them
       for (const tc of toolCalls) {
+        if (signal.aborted) break;
         logger.debug('CHAT', `executing tool`, tc.function.name);
         send({ type: 'tool_call', toolCall: { id: tc.id, name: tc.function.name, arguments: tc.function.arguments } });
 
         const result = await mcpService.executeToolCall(
           tc.function.name,
           tc.function.arguments,
-          toolToServer
+          toolToServer,
+          { signal }
         );
 
         send({ type: 'tool_result', toolCallId: tc.id, result });
@@ -254,14 +269,19 @@ router.post('/:conversationId', async (req, res) => {
       send({ type: 'round_end' });
     }
 
-    if (!completed) {
+    if (!completed && !signal.aborted) {
       logger.warn('CHAT', `max rounds reached [${conversationId}]`);
       store.addMessage(conversationId, { role: 'assistant', content: MAX_ROUNDS_NOTICE });
       send({ type: 'delta', content: MAX_ROUNDS_NOTICE });
       send({ type: 'done', message: { role: 'assistant', content: MAX_ROUNDS_NOTICE } });
     }
   } catch (err) {
-    send({ type: 'error', error: err.message });
+    if (signal.aborted) {
+      logger.info('CHAT', `cancelled [${conversationId}]`);
+    } else {
+      logger.error('CHAT', `failed [${conversationId}]`, err.message);
+      send({ type: 'error', error: err.message });
+    }
   } finally {
     res.end();
   }

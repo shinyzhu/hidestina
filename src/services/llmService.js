@@ -33,10 +33,11 @@ function buildClient(providerId) {
  * @param {Array}  opts.messages
  * @param {Array}  [opts.tools]
  * @param {Object} [opts.options]   extra params (temperature, max_tokens, …)
+ * @param {AbortSignal} [opts.signal] abort signal for the upstream request
  * @param {function} opts.onChunk  called for each text delta (string)
  * @param {function} opts.onDone   called with final message object
  */
-async function streamCompletion({ providerId, model, messages, tools, options = {}, onChunk, onDone }) {
+async function streamCompletion({ providerId, model, messages, tools, options = {}, signal, onChunk, onDone }) {
   const client = buildClient(providerId);
 
   const params = {
@@ -54,7 +55,7 @@ async function streamCompletion({ providerId, model, messages, tools, options = 
 
   logger.info('LLM', `streamCompletion [model: ${model}]`);
 
-  const stream = await client.chat.completions.create(params);
+  const stream = await client.chat.completions.create(params, { signal });
 
   let fullContent = '';
   let toolCallsMap = {};  // index -> {id, type, function: {name, arguments}}
