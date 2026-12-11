@@ -6,6 +6,7 @@ require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const logger = require('./logger');
+const { version } = require('../package.json');
 
 const conversationsRouter = require('./routes/conversations');
 const chatRouter = require('./routes/chat');
@@ -57,7 +58,7 @@ app.use('/api/skills', apiLimiter, skillsRouter);
 
 // ── Health check ──────────────────────────────────────────────────────────────
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', version: '1.1.0' });
+  res.json({ status: 'ok', version });
 });
 
 // ── SPA fallback ──────────────────────────────────────────────────────────────
