@@ -5,8 +5,10 @@ const store = require('../store');
 const llmService = require('../services/llmService');
 const mcpService = require('../services/mcpService');
 const logger = require('../logger');
+const { createHash } = require('crypto');
 
 const router = Router();
+const MAX_ACTIVE_SKILL_CONTENT_LENGTH = 64_000;
 
 /**
  * POST /api/chat/:conversationId
@@ -78,9 +80,32 @@ router.post('/:conversationId', async (req, res) => {
     store.updateConversation(conversationId, convUpdates);
   }
 
+  const effectiveSkills = Array.isArray(enabledSkills) ? enabledSkills : conv.enabledSkills;
+  const selectedSkillIds = Array.isArray(effectiveSkills) ? effectiveSkills : null;
+  const activeSkills = store.listSkills().filter((skill) => {
+    if (!skill.enabled || !skill.content) return false;
+    return selectedSkillIds === null || selectedSkillIds.includes(skill.id);
+  });
+  const activeSkillContentLength = activeSkills.reduce((total, skill) => total + skill.content.length, 0);
+  if (activeSkillContentLength > MAX_ACTIVE_SKILL_CONTENT_LENGTH) {
+    return res.status(400).json({
+      error: `Selected skills use too much context (${activeSkillContentLength} characters; max ${MAX_ACTIVE_SKILL_CONTENT_LENGTH}).`,
+    });
+  }
+  const appliedSkills = activeSkills.map((skill) => ({
+    id: skill.id,
+    name: skill.name,
+    contentHash: createHash('sha256').update(skill.content).digest('hex').slice(0, 12),
+  }));
+
   // Persist the user message (store file metadata, not full content, to keep store lean)
   const filesMeta = validFiles.length > 0 ? validFiles.map((f) => ({ name: f.name })) : undefined;
-  store.addMessage(conversationId, { role: 'user', content: message || '', files: filesMeta });
+  store.addMessage(conversationId, {
+    role: 'user',
+    content: message || '',
+    files: filesMeta,
+    appliedSkills,
+  });
 
   // Set up SSE
   res.setHeader('Content-Type', 'text/event-stream');
@@ -139,14 +164,6 @@ router.post('/:conversationId', async (req, res) => {
       }
     }
 
-    // Inject skill instructions from standalone skills collection
-    const effectiveSkills = Array.isArray(enabledSkills) ? enabledSkills : conv.enabledSkills;
-    const selectedSkillIds = Array.isArray(effectiveSkills) ? effectiveSkills : null;
-    const activeSkills = store.listSkills().filter((s) => {
-      if (!s.enabled || !s.content) return false;
-      if (selectedSkillIds) return selectedSkillIds.includes(s.id);
-      return true;
-    });
     if (activeSkills.length > 0) {
       const skillContent = activeSkills
         .map((s) => `## ${s.name}\n\n${s.content}`)

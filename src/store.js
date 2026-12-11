@@ -99,7 +99,7 @@ function deleteConversation(id) {
   return true;
 }
 
-function addMessage(conversationId, { role, content, toolCalls, toolCallId, name, files }) {
+function addMessage(conversationId, { role, content, toolCalls, toolCallId, name, files, appliedSkills }) {
   const conv = store.conversations.find((c) => c.id === conversationId);
   if (!conv) return null;
   const msg = {
@@ -112,6 +112,7 @@ function addMessage(conversationId, { role, content, toolCalls, toolCallId, name
   if (toolCallId) msg.toolCallId = toolCallId;
   if (name) msg.name = name;
   if (files && files.length > 0) msg.files = files;
+  if (appliedSkills && appliedSkills.length > 0) msg.appliedSkills = appliedSkills;
   conv.messages.push(msg);
   conv.messageCount = conv.messages.length;
   conv.updatedAt = new Date().toISOString();

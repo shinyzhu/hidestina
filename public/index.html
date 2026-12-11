@@ -584,12 +584,12 @@
       <input type="hidden" id="skill-id" />
       <div>
         <label class="block text-xs font-semibold text-gray-400 mb-1">Name *</label>
-        <input id="skill-name" type="text" required placeholder="e.g. Code Review, Writing Style…"
+        <input id="skill-name" type="text" required maxlength="100" placeholder="e.g. Code Review, Writing Style…"
           class="w-full bg-[#252d3d] border border-[#30363d] rounded-xl px-3 py-2 text-sm text-gray-200 focus:outline-none focus:border-accent transition-colors" />
       </div>
       <div>
         <label class="block text-xs font-semibold text-gray-400 mb-1">Description</label>
-        <input id="skill-desc" type="text" placeholder="What does this skill do?"
+        <input id="skill-desc" type="text" maxlength="500" placeholder="What does this skill do?"
           class="w-full bg-[#252d3d] border border-[#30363d] rounded-xl px-3 py-2 text-sm text-gray-200 focus:outline-none focus:border-accent transition-colors" />
       </div>
       <div class="flex items-center gap-2">
@@ -607,11 +607,11 @@
             <input type="file" id="skill-file-input" accept=".md,text/markdown" class="hidden" onchange="handleSkillFileUpload(this)" />
           </div>
         </div>
-        <textarea id="skill-content" rows="12" placeholder="Write the skill instructions in Markdown…"
+        <textarea id="skill-content" rows="12" maxlength="32000" placeholder="Write the skill instructions in Markdown…"
           aria-describedby="skill-content-hint"
           class="skill-content-editor w-full bg-[#252d3d] border border-[#30363d] rounded-xl px-3 py-2 text-xs font-mono text-gray-200 placeholder-gray-600 leading-relaxed focus:outline-none focus:border-accent transition-colors"></textarea>
         <p id="skill-content-hint" class="mt-1 text-[11px] leading-relaxed text-gray-500">
-          Markdown supported. Content is injected as a system message when this skill is enabled.
+          Markdown supported. Content is injected as a system message when this skill is enabled. Maximum 32,000 characters per skill.
         </p>
       </div>
       <div class="flex gap-3 pt-2">
@@ -899,10 +899,16 @@ function createMessageEl(msg, toolResultsByCallId) {
     const fileBadgesHtml = (msg.files && msg.files.length > 0)
       ? `<div class="flex flex-wrap gap-1 mb-1.5">${msg.files.map(f => `<span class="file-badge"><span>📄</span><span class="file-name">${escapeHtml(f.name)}</span></span>`).join('')}</div>`
       : '';
+    const skillBadgesHtml = Array.isArray(msg.appliedSkills) && msg.appliedSkills.length > 0
+      ? `<div class="flex flex-wrap justify-end gap-1 mb-1.5">${msg.appliedSkills.map(skill =>
+          `<span class="rounded-full bg-white/10 px-2 py-0.5 text-[10px] text-white/80" title="Skill revision ${escapeHtml(skill.contentHash || '')}">📝 ${escapeHtml(skill.name || 'Skill')}</span>`
+        ).join('')}</div>`
+      : '';
     wrap.className = 'flex justify-end';
     wrap.innerHTML = `
       <div class="max-w-[80%] bg-accent/20 border border-accent/30 rounded-2xl rounded-br-md px-4 py-3">
         ${fileBadgesHtml}
+        ${skillBadgesHtml}
         <div class="text-sm text-gray-200 whitespace-pre-wrap">${escapeHtml(msg.content || '')}</div>
       </div>`;
   } else if (msg.role === 'assistant') {
@@ -1155,9 +1161,13 @@ async function sendMessage() {
   document.getElementById('empty-state').style.display = 'none';
 
   // Append user message (with file badges if any)
-  const userMsg = { role: 'user', content: text, files: filesMeta };
+  const appliedSkills = getSelectedSkillIds()
+    .map(id => state.skills.find(skill => skill.id === id))
+    .filter(skill => skill?.enabled && skill?.content)
+    .map(skill => ({ id: skill.id, name: skill.name }));
+  const userMsg = { role: 'user', content: text, files: filesMeta, appliedSkills };
   appendMessage(userMsg);
-  state.currentMessages.push({ role: 'user', content: text, files: filesMeta });
+  state.currentMessages.push(userMsg);
   updateContextIndicator(state.currentMessages);
   scrollToBottom();
 
@@ -1865,14 +1875,16 @@ function updateSkillContentCount() {
   const counter = document.getElementById('skill-content-count');
   if (!editor || !counter) return;
   const length = editor.value.length;
-  counter.textContent = `${length.toLocaleString()} char${length === 1 ? '' : 's'}`;
+  const tokenEstimate = Math.ceil(length / 4);
+  counter.textContent = `${length.toLocaleString()} / 32,000 chars · ~${tokenEstimate.toLocaleString()} tokens`;
+  counter.classList.toggle('text-red-400', length >= 32_000);
 }
 
 function handleSkillFileUpload(input) {
   const file = input.files[0];
   if (!file) return;
-  if (file.size > 512 * 1024) {
-    toast('Skill file must be under 512 KB', 'error');
+  if (file.size > 32_000) {
+    toast('Skill file must be at most 32,000 bytes', 'error');
     input.value = '';
     return;
   }
@@ -1883,7 +1895,13 @@ function handleSkillFileUpload(input) {
   }
   const reader = new FileReader();
   reader.onload = function(e) {
-    editor.value = e.target.result;
+    const content = String(e.target.result || '');
+    if (content.length > 32_000) {
+      toast('Imported skill content exceeds 32,000 characters', 'error');
+      input.value = '';
+      return;
+    }
+    editor.value = content;
     updateSkillContentCount();
     toast(`Imported ${file.name}`, 'success');
     input.value = '';
