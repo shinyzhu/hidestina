@@ -9,6 +9,7 @@ A modern, beautiful Express chat application for conversing with **custom LLMs**
 - 🔧 **MCP tools** — add Model Context Protocol servers to give the LLM tools (web search, file access, databases…)
 - 🧠 **Skills** — define reusable system prompt instructions and selectively enable them per conversation
 - ⚡ **Streaming responses** — real-time token streaming with an agentic tool-call loop
+- 📎 **Text file attachments** — attach up to 10 files per message, 1 MB per file
 - 🛡️ **Harness runtime** — persisted run events, resumable streams, tool approval, timeout and explicit cancellation
 - 🌙 **Dark / light mode** — toggle with one click
 - 📱 **Responsive** — works on desktop and mobile

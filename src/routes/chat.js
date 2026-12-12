@@ -6,8 +6,23 @@ const harnessService = require('../services/harnessService');
 const logger = require('../logger');
 
 const router = Router();
-const MAX_FILE_LENGTH = 1024 * 1024;
+const MAX_FILE_BYTES = 1024 * 1024;
+const MAX_FILES = 10;
 const MAX_ACTIVE_SKILL_CONTENT_LENGTH = 64_000;
+
+function normalizeRequestFiles(requestFiles) {
+  const files = [];
+  const rejectedFiles = [];
+  for (const file of requestFiles) {
+    if (!file || typeof file.name !== 'string' || typeof file.content !== 'string') continue;
+    if (Buffer.byteLength(file.content, 'utf8') > MAX_FILE_BYTES) {
+      rejectedFiles.push(file.name);
+      continue;
+    }
+    files.push({ name: file.name.slice(0, 255), content: file.content });
+  }
+  return { files, rejectedFiles };
+}
 
 function streamRun(runId, res, afterSequence = 0) {
   res.setHeader('Content-Type', 'text/event-stream');
@@ -40,21 +55,19 @@ router.post('/:conversationId', (req, res) => {
   const request = req.body || {};
   const model = request.model || conversation.model || '';
   const providerId = request.providerId || conversation.providerId || undefined;
-  if ((!request.message && (!request.files || request.files.length === 0)) || !model) {
-    return res.status(400).json({ error: 'message (or files) and model are required' });
+  const incomingFiles = Array.isArray(request.files) ? request.files : [];
+  if (incomingFiles.length > MAX_FILES) {
+    return res.status(400).json({ error: `You can attach up to ${MAX_FILES} files per message.` });
   }
 
-  const files = [];
-  const rejectedFiles = [];
-  if (Array.isArray(request.files)) {
-    for (const file of request.files) {
-      if (!file || typeof file.name !== 'string' || typeof file.content !== 'string') continue;
-      if (file.content.length > MAX_FILE_LENGTH) {
-        rejectedFiles.push(file.name);
-        continue;
-      }
-      files.push({ name: file.name.slice(0, 255), content: file.content });
+  const { files, rejectedFiles } = normalizeRequestFiles(incomingFiles);
+  if ((!request.message && files.length === 0) || !model) {
+    if (!request.message && rejectedFiles.length > 0) {
+      return res.status(400).json({
+        error: `All attached files exceeded the 1 MB size limit: ${rejectedFiles.join(', ')}`,
+      });
     }
+    return res.status(400).json({ error: 'message (or files) and model are required' });
   }
   if (rejectedFiles.length > 0) {
     logger.warn('CHAT', `Files rejected (size limit): ${rejectedFiles.join(', ')}`);
@@ -102,5 +115,11 @@ router.get('/runs/:runId', (req, res) => {
   if (!run) return res.status(404).json({ error: 'Run not found' });
   streamRun(run.id, res, afterSequence);
 });
+
+router._internals = {
+  normalizeRequestFiles,
+  MAX_FILE_BYTES,
+  MAX_FILES,
+};
 
 module.exports = router;
