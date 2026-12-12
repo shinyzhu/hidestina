@@ -127,6 +127,26 @@
     /* Custom scrollable areas */
     .scroll-area { overflow-y: auto; }
 
+    /* View run link (shared by live and history messages) */
+    .run-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      border: 1px solid #30363d;
+      border-radius: 0.375rem;
+      padding: 0.12rem 0.45rem;
+      font-size: 11px;
+      color: #7c6aff;
+      background: #161b27;
+      cursor: pointer;
+    }
+    .run-link:hover {
+      color: #9c8bff;
+      text-decoration: none;
+      background: rgba(124, 106, 255, 0.18);
+      border-color: rgba(124, 106, 255, 0.35);
+    }
+
     /* ── Light mode overrides ─────────────────────────────────────────
        Unlayered <style> rules always beat Tailwind's @layer utilities.
        All html:not(.dark) rules apply when dark class is absent.
@@ -170,6 +190,8 @@
     html:not(.dark) .text-purple-300                         { color: #6d28d9; }
     html:not(.dark) .text-green-300,
     html:not(.dark) .text-green-400                          { color: #166534; }
+    html:not(.dark) .run-link                                { color: #5b4fcf; background: #ffffff; border-color: #cbd5e1; }
+    html:not(.dark) .run-link:hover                          { color: #4a3ec1; background: #ede9fe; border-color: #c4b5fd; }
 
     /* Tool call / result cards */
     html:not(.dark) .bg-purple-900\/50                       { background-color: #ede9fe; }
@@ -944,6 +966,17 @@ function appendMessage(msg, toolResultsByCallId) {
   return el;
 }
 
+function renderViewRunButton(runId, {
+  extraClass = 'mt-2',
+  showRunShortId = true,
+} = {}) {
+  const shortId = showRunShortId ? `<code class="text-[10px] text-gray-600">${escapeHtml(runId.slice(0, 8))}</code>` : '';
+  return `<button type="button" class="${extraClass} run-link"
+      onclick="openRunInspector('${escapeHtml(runId)}')">
+      <span>◌</span><span>View run</span>${shortId}
+    </button>`;
+}
+
 function createMessageEl(msg, toolResultsByCallId) {
   const wrap = document.createElement('div');
 
@@ -965,10 +998,7 @@ function createMessageEl(msg, toolResultsByCallId) {
       </div>`;
   } else if (msg.role === 'assistant') {
     const runButton = msg.runId && (!msg.toolCalls || msg.toolCalls.length === 0)
-      ? `<button type="button" class="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-[#30363d] bg-[#161b27] px-2 py-1 text-[11px] text-gray-500 hover:text-white"
-          onclick="openRunInspector('${escapeHtml(msg.runId)}')">
-          <span>◌</span><span>View run</span><code class="text-[10px] text-gray-600">${escapeHtml(msg.runId.slice(0, 8))}</code>
-        </button>`
+      ? renderViewRunButton(msg.runId)
       : '';
     wrap.className = 'flex gap-3 animate-fade-in';
     wrap.innerHTML = `
@@ -1275,7 +1305,7 @@ async function sendMessage() {
     runStatusEl.innerHTML = `
       <span class="text-green-400">●</span>
       <span>${escapeHtml(label)}</span>
-      <button type="button" onclick="openRunInspector('${escapeHtml(runId)}')" class="text-accent hover:text-accent-light">View run</button>`;
+      ${renderViewRunButton(runId, { extraClass: '', showRunShortId: true })}`;
   };
 
   try {
