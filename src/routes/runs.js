@@ -20,6 +20,11 @@ router.get('/:id', (req, res) => {
   res.json(run);
 });
 
+router.get('/:id/logs', (req, res) => {
+  if (!store.getRun(req.params.id)) return res.status(404).json({ error: 'Run not found' });
+  res.json(store.listRunLogs(req.params.id, req.query.limit));
+});
+
 router.post('/:id/cancel', (req, res) => {
   const run = harnessService.cancelRun(req.params.id);
   if (!run) return res.status(404).json({ error: 'Run not found' });

@@ -8,6 +8,7 @@ test('read tools execute without approval', () => {
   assert.deepEqual(evaluateToolCall('mcp_maps_search_places'), {
     risk: 'read',
     requiresApproval: false,
+    reason: 'no write-operation pattern matched',
   });
 });
 

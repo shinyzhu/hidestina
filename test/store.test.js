@@ -16,12 +16,14 @@ test('SQLite store persists conversation updates across processes', () => {
     const store = require('./src/store');
     const conversation = store.createConversation({ title: 'SQLite test', model: 'test-model' });
     store.addMessage(conversation.id, { role: 'user', content: 'persist me' });
+    store.addMessage(conversation.id, { role: 'assistant', content: 'saved', runId: 'run-1' });
     console.log(conversation.id);
   `;
   const readScript = `
     const store = require('./src/store');
     const conversation = store.getConversation(process.argv[1]);
     if (!conversation || conversation.messages[0]?.content !== 'persist me') process.exit(1);
+    if (conversation.messages[1]?.runId !== 'run-1') process.exit(2);
     console.log(conversation.title);
   `;
 

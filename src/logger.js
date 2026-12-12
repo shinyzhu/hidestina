@@ -1,117 +1,151 @@
 'use strict';
 
-const ENV = process.env.NODE_ENV || 'development';
-const LOG_LEVEL = process.env.LOG_LEVEL || (ENV === 'production' ? 'info' : 'debug');
+const { AsyncLocalStorage } = require('async_hooks');
+const { randomUUID } = require('crypto');
 
+const contextStorage = new AsyncLocalStorage();
 const LEVELS = { debug: 0, info: 1, warn: 2, error: 3 };
-const CURRENT_LEVEL = LEVELS[LOG_LEVEL] || LEVELS.info;
+const ENV = process.env.NODE_ENV || 'development';
+const CURRENT_LEVEL = LEVELS[process.env.LOG_LEVEL || (ENV === 'production' ? 'info' : 'debug')] || LEVELS.info;
+const LOG_FORMAT = process.env.LOG_FORMAT || (ENV === 'production' ? 'json' : 'pretty');
+const MAX_STRING_LENGTH = 1000;
+const REDACTED = '[REDACTED]';
+const SENSITIVE_KEYS = /authorization|cookie|api[-_]?key|token|secret|password|passwd|credential/i;
 
-function timestamp() {
-  return new Date().toISOString().slice(11, 23);
+function redact(value, key = '') {
+  if (SENSITIVE_KEYS.test(key)) return REDACTED;
+  if (typeof value === 'string') {
+    return value.length > MAX_STRING_LENGTH
+      ? `${value.slice(0, MAX_STRING_LENGTH)}…[${value.length - MAX_STRING_LENGTH} chars omitted]`
+      : value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redact(item));
+  }
+  if (value instanceof Error) {
+    return {
+      name: value.name,
+      code: value.code,
+      message: redact(value.message),
+      stack: ENV === 'production' ? undefined : redact(value.stack),
+    };
+  }
+  if (value && typeof value === 'object') {
+    const result = {};
+    for (const [childKey, childValue] of Object.entries(value)) {
+      result[childKey] = redact(childValue, childKey);
+    }
+    return result;
+  }
+  return value;
 }
 
-function colorize(level) {
-  const colors = {
-    debug: '\x1b[36m',  // cyan
-    info: '\x1b[32m',   // green
-    warn: '\x1b[33m',   // yellow
-    error: '\x1b[31m',  // red
-    reset: '\x1b[0m',
+function summarize(error) {
+  if (!error) return undefined;
+  return redact(error instanceof Error ? error : new Error(String(error)));
+}
+
+function createEntry(level, component, event, fields = {}) {
+  return {
+    timestamp: new Date().toISOString(),
+    level,
+    component,
+    event,
+    ...contextStorage.getStore(),
+    ...redact(fields),
   };
-  return colors[level] || colors.reset;
 }
 
-function format(level, context, message, data) {
-  const color = colorize(level);
-  const reset = colorize('reset');
-  const levelStr = level.toUpperCase().padEnd(5);
-  const contextStr = context ? `[${context}]` : '';
-  
-  let output = `${color}${timestamp()} ${levelStr}${reset} ${contextStr}`;
-  if (message) output += ` ${message}`;
-  
-  return output;
+function write(entry) {
+  if (LOG_FORMAT === 'json') {
+    const line = JSON.stringify(entry);
+    (entry.level === 'error' ? console.error : console.log)(line);
+    return;
+  }
+  const colors = {
+    debug: '\x1b[36m',
+    info: '\x1b[32m',
+    warn: '\x1b[33m',
+    error: '\x1b[31m',
+  };
+  const reset = '\x1b[0m';
+  const { timestamp, level, component, event, ...fields } = entry;
+  const context = component ? `[${component}]` : '';
+  const suffix = Object.keys(fields).length ? ` ${JSON.stringify(fields)}` : '';
+  (level === 'error' ? console.error : console.log)(
+    `${colors[level] || ''}${timestamp.slice(11, 23)} ${level.toUpperCase().padEnd(5)}${reset} ${context} ${event}${suffix}`
+  );
+}
+
+function emit(level, component, event, fields) {
+  if (CURRENT_LEVEL > LEVELS[level]) return;
+  const entry = createEntry(level, component, event, fields);
+  write(entry);
+  logger.persist?.(entry);
+}
+
+function child(fields) {
+  const context = { ...contextStorage.getStore(), ...redact(fields) };
+  return {
+    debug: (event, data) => logger.debug(context.component || 'APP', event, { ...context, ...data }),
+    info: (event, data) => logger.info(context.component || 'APP', event, { ...context, ...data }),
+    warn: (event, data) => logger.warn(context.component || 'APP', event, { ...context, ...data }),
+    error: (event, error, data) => logger.error(context.component || 'APP', event, error, { ...context, ...data }),
+  };
 }
 
 const logger = {
-  debug(context, message, data) {
-    if (CURRENT_LEVEL <= LEVELS.debug) {
-      const log = format('debug', context, message, data);
-      console.log(log, data || '');
-    }
+  persist: null,
+  redact,
+  summarize,
+  createRequestContext(fields = {}) {
+    return {
+      ...redact(fields),
+      requestId: fields.requestId || randomUUID(),
+    };
   },
-
-  info(context, message, data) {
-    if (CURRENT_LEVEL <= LEVELS.info) {
-      const log = format('info', context, message, data);
-      console.log(log, data || '');
-    }
+  withContext(context, callback) {
+    return contextStorage.run({ ...contextStorage.getStore(), ...context }, callback);
   },
-
-  warn(context, message, data) {
-    if (CURRENT_LEVEL <= LEVELS.warn) {
-      const log = format('warn', context, message, data);
-      console.warn(log, data || '');
-    }
+  getContext() {
+    return { ...contextStorage.getStore() };
   },
-
-  error(context, message, data) {
-    if (CURRENT_LEVEL <= LEVELS.error) {
-      const log = format('error', context, message, data);
-      console.error(log, data || '');
-    }
+  debug(component, event, fields = {}) {
+    emit('debug', component, event, fields);
   },
-
-  // Specialized logging for tools
+  info(component, event, fields = {}) {
+    emit('info', component, event, fields);
+  },
+  warn(component, event, fields = {}) {
+    emit('warn', component, event, fields);
+  },
+  error(component, event, error, fields = {}) {
+    const errorDetails = error instanceof Error
+      ? summarize(error)
+      : summarize(new Error(String(error || 'Unknown error')));
+    emit('error', component, event, { ...fields, error: errorDetails });
+  },
   tools(toolNames) {
-    if (CURRENT_LEVEL <= LEVELS.info) {
-      const names = Array.isArray(toolNames) ? toolNames : [toolNames];
-      const output = format('info', 'TOOLS', `enabled [${names.length}]`);
-      if (names.length > 0) {
-        console.log(output);
-        names.forEach((name) => console.log(`  → ${name}`));
-      }
-    }
+    emit('info', 'LLM', 'tools.enabled', { toolNames });
   },
-
-  // Specialized logging for tool calls
   toolCall(toolName, args) {
-    if (CURRENT_LEVEL <= LEVELS.debug) {
-      const output = format('debug', 'TOOL', `calling`);
-      console.log(output);
-      console.log(`  name: ${toolName}`);
-      if (args) {
-        const argsStr = typeof args === 'string' ? args : JSON.stringify(args, null, 2);
-        const lines = argsStr.split('\n').slice(0, 5); // Limit to 5 lines
-        console.log(`  args: ${lines.join('\n        ')}`);
-        if (argsStr.split('\n').length > 5) console.log(`        ...`);
-      }
-    }
+    emit('debug', 'MCP', 'tool.called', {
+      toolName,
+      arguments: typeof args === 'object' ? redact(args) : String(args || '').slice(0, 1000),
+    });
   },
-
-  // Specialized logging for tool results
   toolResult(toolName, result, success = true) {
-    if (CURRENT_LEVEL <= LEVELS.debug) {
-      const status = success ? '✓' : '✗';
-      const output = format('debug', 'TOOL', `result ${status}`);
-      console.log(output);
-      console.log(`  name: ${toolName}`);
-      if (result) {
-        const resultStr = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
-        const lines = resultStr.split('\n').slice(0, 3); // Limit to 3 lines
-        console.log(`  result: ${lines.join('\n          ')}`);
-        if (resultStr.split('\n').length > 3) console.log(`          ...`);
-      }
-    }
+    emit('debug', 'MCP', 'tool.result', {
+      toolName,
+      success,
+      resultType: typeof result,
+      resultSize: JSON.stringify(result || '').length,
+    });
   },
-
-  // Specialized logging for API requests/responses
   api(method, path, statusOrMessage) {
-    if (CURRENT_LEVEL <= LEVELS.info) {
-      const output = format('info', 'API', `${method.padEnd(6)} ${path}`);
-      console.log(output, statusOrMessage || '');
-    }
+    emit('info', 'HTTP', 'request.completed', { method, path, status: statusOrMessage });
   },
+  child,
 };
 
 module.exports = logger;

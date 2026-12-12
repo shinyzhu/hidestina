@@ -35,6 +35,21 @@ db.exec(`
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    level TEXT NOT NULL,
+    component TEXT,
+    event TEXT NOT NULL,
+    request_id TEXT,
+    conversation_id TEXT,
+    run_id TEXT,
+    data TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS logs_run_idx ON logs(run_id, id);
+  CREATE INDEX IF NOT EXISTS logs_timestamp_idx ON logs(timestamp);
 `);
 
 const statements = {
@@ -44,7 +59,20 @@ const statements = {
   get: db.prepare('SELECT data FROM entities WHERE collection = ? AND id = ?'),
   put: db.prepare('INSERT INTO entities(collection, id, data) VALUES (?, ?, ?) ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data'),
   delete: db.prepare('DELETE FROM entities WHERE collection = ? AND id = ?'),
+  insertLog: db.prepare(`
+    INSERT INTO logs(timestamp, level, component, event, request_id, conversation_id, run_id, data)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `),
+  listLogsForRun: db.prepare('SELECT * FROM logs WHERE run_id = ? ORDER BY id DESC LIMIT ?'),
+  countLogs: db.prepare('SELECT COUNT(*) AS count FROM logs'),
+  pruneLogs: db.prepare(`
+    DELETE FROM logs
+    WHERE id NOT IN (
+      SELECT id FROM logs ORDER BY id DESC LIMIT ?
+    )
+  `),
 };
+let logCount = statements.countLogs.get().count;
 
 function parseEntity(row) {
   return row ? JSON.parse(row.data) : null;
@@ -149,7 +177,7 @@ function deleteConversation(id) {
   return deleteEntity('conversations', id);
 }
 
-function addMessage(conversationId, { role, content, toolCalls, toolCallId, name, files, appliedSkills }) {
+function addMessage(conversationId, { role, content, toolCalls, toolCallId, name, files, appliedSkills, runId }) {
   const conversation = getConversation(conversationId);
   if (!conversation) return null;
   const message = {
@@ -163,6 +191,7 @@ function addMessage(conversationId, { role, content, toolCalls, toolCallId, name
   if (name) message.name = name;
   if (files && files.length > 0) message.files = files;
   if (appliedSkills && appliedSkills.length > 0) message.appliedSkills = appliedSkills;
+  if (runId) message.runId = runId;
   conversation.messages.push(message);
   conversation.messageCount = conversation.messages.length;
   conversation.updatedAt = new Date().toISOString();
@@ -184,7 +213,7 @@ function getRun(id) {
   return getEntity('runs', id);
 }
 
-function createRun({ conversationId, providerId, model, enabledMcpServers, enabledSkills }) {
+function createRun({ conversationId, providerId, model, enabledMcpServers, enabledSkills, requestId }) {
   const now = new Date().toISOString();
   return saveEntity('runs', {
     id: uuidv4(),
@@ -193,6 +222,7 @@ function createRun({ conversationId, providerId, model, enabledMcpServers, enabl
     model,
     enabledMcpServers,
     enabledSkills,
+    requestId: requestId || null,
     status: 'running',
     events: [],
     nextEventSequence: 1,
@@ -220,6 +250,30 @@ function appendRunEvent(id, event) {
   run.updatedAt = storedEvent.createdAt;
   saveEntity('runs', run);
   return storedEvent;
+}
+
+function appendLog(entry) {
+  statements.insertLog.run(
+    entry.timestamp,
+    entry.level,
+    entry.component || null,
+    entry.event,
+    entry.requestId || null,
+    entry.conversationId || null,
+    entry.runId || null,
+    JSON.stringify(entry)
+  );
+  logCount++;
+  if (logCount > 50_500 && logCount % 500 === 0) {
+    statements.pruneLogs.run(50_000);
+    logCount = 50_000;
+  }
+}
+
+function listRunLogs(runId, limit = 500) {
+  return statements.listLogsForRun.all(runId, Math.max(1, Math.min(Number(limit) || 500, 2000)))
+    .map((row) => JSON.parse(row.data))
+    .reverse();
 }
 
 // ── LLM Providers ─────────────────────────────────────────────────────────────
@@ -336,6 +390,8 @@ module.exports = {
   createRun,
   updateRun,
   appendRunEvent,
+  appendLog,
+  listRunLogs,
   listLLMProviders,
   getLLMProvider,
   createLLMProvider,

@@ -24,6 +24,7 @@ function emitRunEvent(runId, event, { persist = true } = {}) {
     createdAt: new Date().toISOString(),
   };
   runEvents.emit(runId, storedEvent);
+  logger.debug('HARNESS', 'run.event', { runId, eventType: event.type, sequence: storedEvent?.sequence });
   return storedEvent;
 }
 
@@ -64,8 +65,17 @@ function withTimeout(parentSignal, timeoutMs) {
 
 async function waitForApproval(runId, toolCall) {
   const approval = evaluateToolCall(toolCall.function.name);
+  logger.info('POLICY', 'tool.policy.evaluated', {
+    runId,
+    toolCallId: toolCall.id,
+    toolName: toolCall.function.name,
+    risk: approval.risk,
+    requiresApproval: approval.requiresApproval,
+    reason: approval.reason,
+  });
   if (!approval.requiresApproval) return true;
 
+  const approvalStartedAt = Date.now();
   store.updateRun(runId, { status: 'waiting_approval' });
   emitRunEvent(runId, {
     type: 'approval_required',
@@ -93,6 +103,12 @@ async function waitForApproval(runId, toolCall) {
     toolCallId: toolCall.id,
     approved: decision,
   });
+  logger.info('POLICY', 'tool.approval.resolved', {
+    runId,
+    toolCallId: toolCall.id,
+    approved: decision,
+    durationMs: Date.now() - approvalStartedAt,
+  });
   return decision;
 }
 
@@ -118,6 +134,7 @@ async function executeRun(runId, request, conversation, files) {
   } = request;
   const signal = active.controller.signal;
   let completed = false;
+  const runStartedAt = active.startedAt;
 
   try {
     const effectiveSelection = Array.isArray(enabledMcpServers)
@@ -125,6 +142,12 @@ async function executeRun(runId, request, conversation, files) {
       : conversation.enabledMcpServers;
     const activeSkills = resolveActiveSkills(request.enabledSkills ?? conversation.enabledSkills);
     const messages = buildMessages(conversation, files, activeSkills);
+    logger.info('HARNESS', 'context.built', {
+      runId,
+      messageCount: messages.length,
+      skillCount: activeSkills.length,
+      fileCount: files.length,
+    });
 
     let openaiTools = [];
     let toolToServer = {};
@@ -143,6 +166,15 @@ async function executeRun(runId, request, conversation, files) {
     for (let round = 0; round < MAX_ROUNDS; round++) {
       if (signal.aborted) break;
       let assistantMessage = null;
+      const roundStartedAt = Date.now();
+      let checkpointChars = 0;
+      let streamedChunks = 0;
+      let lastCheckpointAt = Date.now();
+      logger.info('HARNESS', 'llm.round.started', {
+        runId,
+        round: round + 1,
+        toolCount: openaiTools.length,
+      });
 
       await llmService.streamCompletion({
         providerId,
@@ -151,7 +183,21 @@ async function executeRun(runId, request, conversation, files) {
         tools: round === MAX_ROUNDS - 1 ? [] : openaiTools,
         options,
         signal,
-        onChunk: (content) => emitRunEvent(runId, { type: 'delta', content }, { persist: false }),
+        onChunk: (content) => {
+          checkpointChars += content.length;
+          streamedChunks++;
+          emitRunEvent(runId, { type: 'delta', content }, { persist: false });
+          if (Date.now() - lastCheckpointAt >= 500 || checkpointChars >= 2000) {
+            emitRunEvent(runId, {
+              type: 'stream_checkpoint',
+              round: round + 1,
+              outputChars: checkpointChars,
+              chunkCount: streamedChunks,
+            });
+            lastCheckpointAt = Date.now();
+            checkpointChars = 0;
+          }
+        },
         onDone: (message) => {
           assistantMessage = message;
         },
@@ -167,12 +213,19 @@ async function executeRun(runId, request, conversation, files) {
         content: assistantContent,
         toolCalls,
       });
+      logger.info('HARNESS', 'llm.round.completed', {
+        runId,
+        round: round + 1,
+        durationMs: Date.now() - roundStartedAt,
+        outputChars: assistantContent.length,
+        toolCallCount: toolCalls.length,
+      });
 
       if (toolCalls.length === 0) {
         const finalContent = assistantContent.trim()
           ? assistantContent
           : 'The model returned an empty response. Please try again or rephrase your request.';
-        store.addMessage(conversation.id, { role: 'assistant', content: finalContent });
+        store.addMessage(conversation.id, { role: 'assistant', content: finalContent, runId });
         store.updateRun(runId, { status: 'completed', completedAt: new Date().toISOString() });
         emitRunEvent(runId, { type: 'done', message: { role: 'assistant', content: finalContent } });
         completed = true;
@@ -191,6 +244,7 @@ async function executeRun(runId, request, conversation, files) {
         role: 'assistant',
         content: assistantContent,
         toolCalls: persistedToolCalls,
+        runId,
       });
       messages.push({
         role: 'assistant',
@@ -214,13 +268,28 @@ async function executeRun(runId, request, conversation, files) {
         if (!approved) {
           result = { error: 'Tool call was not approved.' };
         } else {
+          const toolStartedAt = Date.now();
           const toolController = withTimeout(signal, MAX_TOOL_TIMEOUT_MS);
-          result = await mcpService.executeToolCall(
-            toolCall.function.name,
-            toolCall.function.arguments,
-            toolToServer,
-            { signal: toolController.signal }
-          );
+          logger.info('HARNESS', 'tool.started', {
+            runId,
+            toolCallId: toolCall.id,
+            toolName: toolCall.function.name,
+          });
+          try {
+            result = await mcpService.executeToolCall(
+              toolCall.function.name,
+              toolCall.function.arguments,
+              toolToServer,
+              { signal: toolController.signal }
+            );
+          } finally {
+            logger.info('HARNESS', 'tool.finished', {
+              runId,
+              toolCallId: toolCall.id,
+              toolName: toolCall.function.name,
+              durationMs: Date.now() - toolStartedAt,
+            });
+          }
         }
 
         emitRunEvent(runId, { type: 'tool_result', toolCallId: toolCall.id, result });
@@ -244,7 +313,7 @@ async function executeRun(runId, request, conversation, files) {
 
     if (!completed && !signal.aborted) {
       const notice = 'The assistant reached the maximum number of tool-call rounds without producing a final answer.';
-      store.addMessage(conversation.id, { role: 'assistant', content: notice });
+      store.addMessage(conversation.id, { role: 'assistant', content: notice, runId });
       store.updateRun(runId, { status: 'completed', completedAt: new Date().toISOString() });
       emitRunEvent(runId, { type: 'delta', content: notice });
       emitRunEvent(runId, { type: 'done', message: { role: 'assistant', content: notice } });
@@ -252,16 +321,25 @@ async function executeRun(runId, request, conversation, files) {
   } catch (err) {
     if (signal.aborted) {
       const run = store.getRun(runId);
+      logger.info('HARNESS', 'run.cancelled', {
+        runId,
+        reason: signal.reason?.message || 'client cancellation',
+      });
       if (run?.status !== 'cancelled') {
         store.updateRun(runId, { status: 'cancelled', completedAt: new Date().toISOString() });
         emitRunEvent(runId, { type: 'cancelled' });
       }
     } else {
-      logger.error('HARNESS', `run failed [${runId}]`, err.message);
+      logger.error('HARNESS', 'run.failed', err, { runId, stage: 'execution' });
       store.updateRun(runId, { status: 'failed', error: err.message, completedAt: new Date().toISOString() });
       emitRunEvent(runId, { type: 'error', error: err.message });
     }
   } finally {
+    logger.info('HARNESS', 'run.settled', {
+      runId,
+      status: store.getRun(runId)?.status,
+      durationMs: Date.now() - runStartedAt,
+    });
     activeRuns.delete(runId);
   }
 }
@@ -287,6 +365,7 @@ function startRun(request, conversation, files) {
     model: request.model,
     enabledMcpServers: request.enabledMcpServers,
     enabledSkills: request.enabledSkills,
+    requestId: logger.getContext().requestId,
   });
   emitRunEvent(run.id, {
     type: 'run_started',
@@ -295,7 +374,15 @@ function startRun(request, conversation, files) {
     userMessageId: userMessage?.id,
   });
   activeRuns.set(run.id, { controller: new AbortController(), startedAt: Date.now() });
-  setImmediate(() => executeRun(run.id, request, persistedConversation, files));
+  logger.info('HARNESS', 'run.started', {
+    runId: run.id,
+    conversationId: conversation.id,
+    model: request.model,
+    useTools: request.useTools,
+  });
+  setImmediate(() => logger.withContext({ runId: run.id, conversationId: conversation.id }, () => (
+    executeRun(run.id, request, persistedConversation, files)
+  )));
   return run;
 }
 

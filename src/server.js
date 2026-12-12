@@ -15,9 +15,17 @@ const mcpRouter = require('./routes/mcp');
 const skillsRouter = require('./routes/skills');
 const runsRouter = require('./routes/runs');
 const harnessService = require('./services/harnessService');
+const store = require('./store');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+logger.persist = (entry) => {
+  try {
+    store.appendLog(entry);
+  } catch (err) {
+    process.stderr.write(`[LOGGER] failed to persist log: ${err.message}\n`);
+  }
+};
 
 // ── Rate limiting ─────────────────────────────────────────────────────────────
 
@@ -49,6 +57,25 @@ const staticLimiter = rateLimit({
 
 // ── Middleware ────────────────────────────────────────────────────────────────
 app.use(express.json({ limit: '12mb' }));
+app.use((req, res, next) => {
+  const context = logger.createRequestContext({
+    requestId: req.get('x-request-id') || undefined,
+    method: req.method,
+    path: req.originalUrl.split('?')[0],
+  });
+  const startedAt = process.hrtime.bigint();
+  res.setHeader('x-request-id', context.requestId);
+  logger.withContext(context, () => {
+    res.on('finish', () => {
+      const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
+      logger.withContext(context, () => logger.info('HTTP', 'request.completed', {
+        status: res.statusCode,
+        durationMs: Math.round(durationMs * 100) / 100,
+      }));
+    });
+    next();
+  });
+});
 app.use(express.static(path.join(__dirname, '..', 'public')));
 
 // ── API Routes ────────────────────────────────────────────────────────────────
@@ -72,7 +99,7 @@ app.get('/{*path}', staticLimiter, (req, res) => {
 
 // ── Start ─────────────────────────────────────────────────────────────────────
 app.listen(PORT, () => {
-  logger.info('SERVER', `✈️ HiDestina running at http://localhost:${PORT}`);
+  logger.info('SERVER', 'server.started', { url: `http://localhost:${PORT}`, version });
 });
 
 module.exports = app;

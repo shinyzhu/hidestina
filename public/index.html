@@ -625,6 +625,48 @@
 <!-- Toast notifications -->
 <div id="toast-container" class="fixed bottom-4 right-4 z-[100] space-y-2"></div>
 
+<!-- Run inspector -->
+<div id="run-inspector-backdrop" class="hidden fixed inset-0 z-[80] bg-black/30" onclick="closeRunInspector()"></div>
+<aside id="run-inspector" class="fixed right-0 top-0 z-[90] flex h-screen w-full max-w-lg translate-x-full flex-col border-l border-[#30363d] bg-[#161b27] shadow-2xl transition-transform duration-200">
+  <header class="flex items-start gap-3 border-b border-[#30363d] px-5 py-4">
+    <div class="min-w-0 flex-1">
+      <div class="flex items-center gap-2">
+        <h2 class="font-semibold text-white">Run inspector</h2>
+        <span id="run-inspector-status" class="rounded-full bg-[#252d3d] px-2 py-0.5 text-[10px] font-semibold text-gray-400">Loading</span>
+      </div>
+      <div id="run-inspector-subtitle" class="mt-1 truncate text-xs text-gray-500"></div>
+    </div>
+    <button type="button" onclick="closeRunInspector()" class="text-xl text-gray-500 hover:text-white" aria-label="Close run inspector">×</button>
+  </header>
+  <div class="border-b border-[#30363d] px-5 py-3">
+    <div class="grid grid-cols-2 gap-2 text-xs">
+      <div class="rounded-xl bg-[#252d3d] p-2.5"><div class="text-gray-500">Duration</div><div id="run-stat-duration" class="mt-1 font-semibold text-gray-200">—</div></div>
+      <div class="rounded-xl bg-[#252d3d] p-2.5"><div class="text-gray-500">Model</div><div id="run-stat-model" class="mt-1 truncate font-semibold text-gray-200">—</div></div>
+      <div class="rounded-xl bg-[#252d3d] p-2.5"><div class="text-gray-500">LLM rounds</div><div id="run-stat-rounds" class="mt-1 font-semibold text-gray-200">—</div></div>
+      <div class="rounded-xl bg-[#252d3d] p-2.5"><div class="text-gray-500">Tools</div><div id="run-stat-tools" class="mt-1 font-semibold text-gray-200">—</div></div>
+    </div>
+  </div>
+  <div class="flex items-center gap-2 border-b border-[#30363d] px-5 py-3">
+    <button type="button" data-run-tab="timeline" class="run-inspector-tab rounded-lg bg-accent/20 px-3 py-1.5 text-xs font-semibold text-accent">Timeline</button>
+    <button type="button" data-run-tab="raw" class="run-inspector-tab rounded-lg px-3 py-1.5 text-xs font-semibold text-gray-500 hover:text-white">Raw JSON</button>
+    <select id="run-log-filter" class="ml-auto rounded-lg border border-[#30363d] bg-[#252d3d] px-2 py-1.5 text-xs text-gray-300">
+      <option value="all">All logs</option>
+      <option value="error">Errors</option>
+      <option value="warn">Warnings</option>
+      <option value="info">Info</option>
+      <option value="debug">Debug</option>
+    </select>
+  </div>
+  <div id="run-inspector-timeline" class="scroll-area min-h-0 flex-1 space-y-2 p-4"></div>
+  <div id="run-inspector-raw" class="hidden min-h-0 flex-1 p-4">
+    <pre class="scroll-area h-full overflow-auto whitespace-pre-wrap rounded-xl border border-[#30363d] bg-[#0f1117] p-3 text-[11px] text-gray-300"></pre>
+  </div>
+  <footer class="flex items-center justify-between border-t border-[#30363d] px-5 py-3">
+    <span id="run-inspector-request-id" class="truncate text-[11px] text-gray-500"></span>
+    <button type="button" id="run-inspector-copy" class="rounded-lg bg-[#252d3d] px-3 py-1.5 text-xs text-gray-300 hover:bg-[#30363d]">Copy JSON</button>
+  </footer>
+</aside>
+
 <script>
 // ─── State ────────────────────────────────────────────────────────────────────
 let state = {
@@ -641,6 +683,14 @@ let state = {
   isStreaming: false,
   streamAbortController: null,
   currentRunId: null,
+  runInspector: {
+    runId: null,
+    run: null,
+    logs: [],
+    tab: 'timeline',
+    filter: 'all',
+    refreshTimer: null,
+  },
 };
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -708,7 +758,7 @@ function closeModal() {
     if (m.id !== 'modal-backdrop') m.classList.add('hidden');
   });
 }
-document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeModal(); closeContextPopover(); closeModelDropdown(); } });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeModal(); closeContextPopover(); closeModelDropdown(); closeRunInspector(); } });
 
 // ─── Settings tabs ────────────────────────────────────────────────────────────
 document.querySelectorAll('.settings-tab').forEach(btn => {
@@ -797,6 +847,7 @@ function restoreMcpSelection(conv) {
   if (Array.isArray(conv.enabledMcpServers)) {
     state.enabledMcpServerIds = [...conv.enabledMcpServers];
   } else {
+    if (runStatusLabel !== 'Failed') runStatusLabel = 'Failed';
     // null means all enabled servers (default)
     state.enabledMcpServerIds = null;
   }
@@ -913,12 +964,19 @@ function createMessageEl(msg, toolResultsByCallId) {
         <div class="text-sm text-gray-200 whitespace-pre-wrap">${escapeHtml(msg.content || '')}</div>
       </div>`;
   } else if (msg.role === 'assistant') {
+    const runButton = msg.runId && (!msg.toolCalls || msg.toolCalls.length === 0)
+      ? `<button type="button" class="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-[#30363d] bg-[#161b27] px-2 py-1 text-[11px] text-gray-500 hover:text-white"
+          onclick="openRunInspector('${escapeHtml(msg.runId)}')">
+          <span>◌</span><span>View run</span><code class="text-[10px] text-gray-600">${escapeHtml(msg.runId.slice(0, 8))}</code>
+        </button>`
+      : '';
     wrap.className = 'flex gap-3 animate-fade-in';
     wrap.innerHTML = `
       <div class="flex-shrink-0 w-7 h-7 rounded-full bg-accent/20 flex items-center justify-center text-sm mt-0.5">✈️</div>
       <div class="flex-1 min-w-0">
         <div class="prose-chat">${msg.content ? renderMarkdown(msg.content) : ''}</div>
         ${renderToolCalls(msg.toolCalls, toolResultsByCallId)}
+        ${runButton}
       </div>`;
   } else if (msg.role === 'tool') {
     wrap.className = 'flex gap-3 animate-fade-in';
@@ -1197,6 +1255,9 @@ async function sendMessage() {
     </div>`;
   document.getElementById('messages-container').appendChild(assistantEl);
   const transcriptEl = assistantEl.querySelector('.assistant-transcript');
+  const runStatusEl = document.createElement('div');
+  runStatusEl.className = 'mt-2 hidden items-center gap-2 text-[11px] text-gray-500';
+  transcriptEl.appendChild(runStatusEl);
   const startTextSegment = (withTopMargin = false) => {
     const el = document.createElement('div');
     el.className = `prose-chat assistant-text${withTopMargin ? ' mt-2' : ''}`;
@@ -1205,6 +1266,17 @@ async function sendMessage() {
   };
   let contentEl = startTextSegment(false);
   let accumulated = '';
+  let runStatusLabel = 'Running';
+  const updateRunStatus = (label, runId = state.currentRunId) => {
+    if (!runId) return;
+    transcriptEl.appendChild(runStatusEl);
+    runStatusEl.classList.remove('hidden');
+    runStatusEl.classList.add('inline-flex');
+    runStatusEl.innerHTML = `
+      <span class="text-green-400">●</span>
+      <span>${escapeHtml(label)}</span>
+      <button type="button" onclick="openRunInspector('${escapeHtml(runId)}')" class="text-accent hover:text-accent-light">View run</button>`;
+  };
 
   try {
     const providerId = state.selectedProviderId || undefined;
@@ -1240,6 +1312,9 @@ async function sendMessage() {
           // Ignore a malformed event instead of aborting the whole stream.
           continue;
         }
+        if (state.runInspector.runId && data.type !== 'delta') {
+          scheduleRunInspectorRefresh();
+        }
 
         if (data.type === 'delta') {
           if (!data.content) {
@@ -1259,6 +1334,8 @@ async function sendMessage() {
           scrollToBottom();
         } else if (data.type === 'run_started') {
           state.currentRunId = data.runId;
+          runStatusLabel = 'Running';
+          updateRunStatus(runStatusLabel, data.runId);
         } else if (data.type === 'assistant_output') {
           if (data.content) {
             accumulated = data.content;
@@ -1305,6 +1382,8 @@ async function sendMessage() {
           }
           scrollToBottom();
         } else if (data.type === 'approval_required') {
+          runStatusLabel = 'Waiting for approval';
+          updateRunStatus(runStatusLabel);
           const tcEl = transcriptEl.querySelector(`[data-tcid="${data.toolCall.id}"]`);
           if (tcEl) {
             const resultArea = tcEl.querySelector('.tool-result-area');
@@ -1321,6 +1400,8 @@ async function sendMessage() {
           }
           scrollToBottom();
         } else if (data.type === 'done') {
+          runStatusLabel = 'Completed';
+          updateRunStatus(runStatusLabel);
           const hasText = [...transcriptEl.querySelectorAll('.assistant-text')]
             .some(el => el.textContent.trim());
           if (!hasText) {
@@ -1339,12 +1420,14 @@ async function sendMessage() {
             updateContextIndicator(state.currentMessages);
           } catch { /* Context indicator is non-critical; ignore fetch failures */ }
         } else if (data.type === 'error' || data.type === 'interrupted') {
+          runStatusLabel = 'Failed';
           throw new Error(data.error);
         }
       }
     }
   } catch (err) {
     if (err.name === 'AbortError') {
+      runStatusLabel = 'Cancelled';
       const stoppedEl = document.createElement('div');
       stoppedEl.className = 'mt-2 text-xs text-gray-500';
       stoppedEl.textContent = 'Generation stopped.';
@@ -1358,6 +1441,10 @@ async function sendMessage() {
     }
   } finally {
     typingEl.classList.add('hidden');
+    const finishedRunId = state.currentRunId;
+    if (finishedRunId) {
+      updateRunStatus(runStatusLabel, finishedRunId);
+    }
     if (state.streamAbortController === streamAbortController) {
       state.streamAbortController = null;
       state.currentRunId = null;
@@ -1380,6 +1467,164 @@ async function resolveToolApproval(toolCallId, approved) {
     toast(err.message, 'error');
   }
 }
+
+function formatDurationMs(durationMs) {
+  if (!Number.isFinite(durationMs)) return '—';
+  if (durationMs < 1000) return `${Math.round(durationMs)}ms`;
+  return `${(durationMs / 1000).toFixed(durationMs < 10_000 ? 2 : 1)}s`;
+}
+
+function formatRunStatus(status) {
+  return String(status || 'unknown').replaceAll('_', ' ');
+}
+
+function scheduleRunInspectorRefresh() {
+  if (!state.runInspector.runId) return;
+  clearTimeout(state.runInspector.refreshTimer);
+  state.runInspector.refreshTimer = setTimeout(() => refreshRunInspector(), 250);
+}
+
+async function openRunInspector(runId) {
+  state.runInspector.runId = runId;
+  document.getElementById('run-inspector-backdrop').classList.remove('hidden');
+  document.getElementById('run-inspector').classList.remove('translate-x-full');
+  document.getElementById('run-inspector-timeline').innerHTML = '<div class="py-10 text-center text-xs text-gray-500">Loading run…</div>';
+  await refreshRunInspector();
+}
+
+function closeRunInspector() {
+  clearTimeout(state.runInspector.refreshTimer);
+  state.runInspector.runId = null;
+  state.runInspector.refreshTimer = null;
+  document.getElementById('run-inspector-backdrop').classList.add('hidden');
+  document.getElementById('run-inspector').classList.add('translate-x-full');
+}
+
+async function refreshRunInspector() {
+  const runId = state.runInspector.runId;
+  if (!runId) return;
+  try {
+    const [run, logs] = await Promise.all([
+      api('GET', `/runs/${runId}`),
+      api('GET', `/runs/${runId}/logs?limit=500`),
+    ]);
+    if (state.runInspector.runId !== runId) return;
+    state.runInspector.run = run;
+    state.runInspector.logs = logs;
+    renderRunInspector();
+  } catch (err) {
+    if (state.runInspector.runId === runId) {
+      document.getElementById('run-inspector-timeline').innerHTML =
+        `<div class="rounded-xl border border-red-500/30 bg-red-900/20 p-3 text-xs text-red-300">${escapeHtml(err.message)}</div>`;
+    }
+  }
+}
+
+function getRunLogs() {
+  const { run, logs, filter } = state.runInspector;
+  const entries = logs.length ? logs : (run?.events || []).map(event => ({
+    timestamp: event.createdAt,
+    level: event.type === 'error' ? 'error' : event.type === 'warning' ? 'warn' : 'info',
+    component: 'EVENT',
+    event: event.type,
+    ...event,
+  }));
+  return filter === 'all' ? entries : entries.filter(entry => entry.level === filter);
+}
+
+function renderRunInspector() {
+  const { run } = state.runInspector;
+  if (!run) return;
+  const startedAt = new Date(run.createdAt).getTime();
+  const endedAt = run.completedAt ? new Date(run.completedAt).getTime() : Date.now();
+  const events = run.events || [];
+  const llmRounds = events.filter(event => event.type === 'assistant_output').length;
+  const toolCalls = events.filter(event => event.type === 'tool_call').length;
+  const toolResults = events.filter(event => event.type === 'tool_result');
+  const toolFailures = toolResults.filter(event => event.result?.error).length;
+  const statusEl = document.getElementById('run-inspector-status');
+  statusEl.textContent = formatRunStatus(run.status);
+  statusEl.className = `rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+    run.status === 'completed' ? 'bg-green-900/40 text-green-300' :
+    run.status === 'failed' ? 'bg-red-900/40 text-red-300' :
+    run.status === 'waiting_approval' ? 'bg-yellow-900/40 text-yellow-300' :
+    'bg-[#252d3d] text-gray-400'
+  }`;
+  document.getElementById('run-inspector-subtitle').textContent = `Run ${run.id.slice(0, 8)} · ${new Date(run.createdAt).toLocaleString()}`;
+  document.getElementById('run-stat-duration').textContent = formatDurationMs(endedAt - startedAt);
+  document.getElementById('run-stat-model').textContent = run.model || '—';
+  document.getElementById('run-stat-model').title = run.model || '';
+  document.getElementById('run-stat-rounds').textContent = String(llmRounds);
+  document.getElementById('run-stat-tools').textContent = `${toolCalls - toolFailures} / ${toolCalls}`;
+  document.getElementById('run-inspector-request-id').textContent = run.requestId ? `request: ${run.requestId}` : '';
+  renderRunTimeline();
+  document.querySelector('#run-inspector-raw pre').textContent = JSON.stringify({
+    run,
+    logs: getRunLogs(),
+  }, null, 2);
+}
+
+function renderRunTimeline() {
+  const container = document.getElementById('run-inspector-timeline');
+  const logs = getRunLogs();
+  if (!logs.length) {
+    container.innerHTML = '<div class="py-10 text-center text-xs text-gray-500">No logs for this filter.</div>';
+    return;
+  }
+  const firstTime = new Date(state.runInspector.run.createdAt).getTime();
+  container.innerHTML = logs.map(log => {
+    const timestamp = new Date(log.timestamp || Date.now()).getTime();
+    const offset = Number.isFinite(timestamp) ? formatDurationMs(timestamp - firstTime) : '—';
+    const tone = log.level === 'error' ? 'text-red-400 border-red-900/40' :
+      log.level === 'warn' ? 'text-yellow-400 border-yellow-900/40' :
+      log.level === 'debug' ? 'text-gray-500 border-[#30363d]' :
+      'text-blue-300 border-blue-900/40';
+    return `
+      <details class="rounded-xl border bg-[#1e2536] ${tone}">
+        <summary class="cursor-pointer list-none px-3 py-2 text-xs">
+          <span class="mr-2 font-mono text-[10px] text-gray-500">${escapeHtml(offset)}</span>
+          <span class="mr-1 font-semibold">${escapeHtml(log.event || 'event')}</span>
+          <span class="text-gray-600">· ${escapeHtml(log.component || '')}</span>
+          ${log.durationMs !== undefined ? `<span class="float-right text-gray-500">${escapeHtml(formatDurationMs(log.durationMs))}</span>` : ''}
+        </summary>
+        <pre class="overflow-x-auto border-t border-[#30363d] px-3 py-2 text-[11px] leading-relaxed text-gray-400">${escapeHtml(JSON.stringify(log, null, 2))}</pre>
+      </details>`;
+  }).join('');
+}
+
+document.querySelectorAll('.run-inspector-tab').forEach(button => {
+  button.addEventListener('click', () => {
+    state.runInspector.tab = button.dataset.runTab;
+    const timeline = state.runInspector.tab === 'timeline';
+    document.getElementById('run-inspector-timeline').classList.toggle('hidden', !timeline);
+    document.getElementById('run-inspector-raw').classList.toggle('hidden', timeline);
+    document.querySelectorAll('.run-inspector-tab').forEach(tab => {
+      const active = tab.dataset.runTab === state.runInspector.tab;
+      tab.classList.toggle('bg-accent/20', active);
+      tab.classList.toggle('text-accent', active);
+      tab.classList.toggle('text-gray-500', !active);
+    });
+  });
+});
+
+document.getElementById('run-log-filter').addEventListener('change', event => {
+  state.runInspector.filter = event.target.value;
+  renderRunTimeline();
+  document.querySelector('#run-inspector-raw pre').textContent = JSON.stringify({
+    run: state.runInspector.run,
+    logs: getRunLogs(),
+  }, null, 2);
+});
+
+document.getElementById('run-inspector-copy').addEventListener('click', async () => {
+  const raw = JSON.stringify({ run: state.runInspector.run, logs: getRunLogs() }, null, 2);
+  try {
+    await navigator.clipboard.writeText(raw);
+    toast('Run diagnostics copied', 'success');
+  } catch {
+    toast('Clipboard access is unavailable', 'error');
+  }
+});
 
 // ─── LLM Providers ────────────────────────────────────────────────────────────
 

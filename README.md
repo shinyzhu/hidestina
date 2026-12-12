@@ -99,6 +99,14 @@ HiDestina/
 npm run dev   # auto-restarts on file changes (uses node --watch)
 ```
 
+See [LOGGING.md](./LOGGING.md) for structured log, trace, and run diagnostic
+configuration.
+
+Completed assistant replies include a **View run** control that opens the Run
+Inspector. It provides a compact status overview, ordered event timeline, level
+filtering, and copyable raw JSON. Active runs can also be inspected while they
+are streaming.
+
 Application data is stored in `data/hidestina.db`. On first startup, an
 existing `data/store.json` is imported transactionally and left in place as a
 recovery backup. Set `HIDESTINA_DB_PATH` to use a different database location.

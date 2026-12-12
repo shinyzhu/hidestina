@@ -7,11 +7,15 @@ const APPROVAL_PATTERNS = [
 
 function evaluateToolCall(toolName) {
   const normalized = String(toolName || '').toLowerCase();
-  const requiresApproval = APPROVAL_PATTERNS.some((pattern) => pattern.test(normalized));
+  const matchedPattern = APPROVAL_PATTERNS.find((pattern) => pattern.test(normalized));
+  const requiresApproval = Boolean(matchedPattern);
 
   return {
     risk: requiresApproval ? 'write' : 'read',
     requiresApproval,
+    reason: requiresApproval
+      ? 'matched write-operation policy'
+      : 'no write-operation pattern matched',
   };
 }
 

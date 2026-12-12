@@ -176,8 +176,9 @@ async function getOrConnectClient(serverId, { signal } = {}) {
   }
 
   const details = failures.length ? failures.slice(0, 5).join('; ') : 'No transport attempts were made';
-  logger.error('MCP', `failed to connect to "${server.name}"`);
-  throw new Error(`Cannot connect to MCP server "${server.name}". Tried: ${details}`);
+  const error = new Error(`Cannot connect to MCP server "${server.name}". Tried: ${details}`);
+  logger.error('MCP', 'connection.failed', error, { serverId, serverName: server.name, attemptCount: failures.length });
+  throw error;
 }
 
 function disconnectClient(serverId) {
@@ -238,7 +239,18 @@ async function getAllEnabledTools(serverIds, { signal } = {}) {
   const usedToolNames = new Set();
 
   const toolResults = await Promise.allSettled(
-    servers.map(async (server) => ({ server, tools: await listTools(server.id, { signal }) }))
+    servers.map(async (server) => {
+      try {
+        return { server, tools: await listTools(server.id, { signal }) };
+      } catch (err) {
+        logger.warn('MCP', 'tools.discovery.server_failed', {
+          serverId: server.id,
+          serverName: server.name,
+          error: logger.summarize(err),
+        });
+        throw err;
+      }
+    })
   );
 
   for (const result of toolResults) {
@@ -279,6 +291,10 @@ async function executeToolCall(qualifiedName, argsJson, toolToServer, { signal }
   try {
     args = typeof argsJson === 'string' ? JSON.parse(argsJson) : argsJson;
   } catch {
+    logger.warn('MCP', 'tool.arguments.invalid', {
+      toolName: qualifiedName,
+      argumentsLength: String(argsJson || '').length,
+    });
     args = {};
   }
 
@@ -287,7 +303,7 @@ async function executeToolCall(qualifiedName, argsJson, toolToServer, { signal }
     return result;
   } catch (err) {
     if (signal?.aborted) throw err;
-    logger.error('MCP', `tool execution failed [${qualifiedName}]`, err.message);
+    logger.error('MCP', 'tool.execution.failed', err, { toolName: qualifiedName });
     return { error: err.message };
   }
 }

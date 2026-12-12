@@ -53,44 +53,70 @@ async function streamCompletion({ providerId, model, messages, tools, options = 
     logger.tools(tools.map((t) => t.function?.name || 'unknown'));
   }
 
-  logger.info('LLM', `streamCompletion [model: ${model}]`);
+  const startedAt = Date.now();
+  logger.info('LLM', 'stream.started', {
+    providerId: providerId || 'environment',
+    model,
+    messageCount: messages.length,
+    toolCount: tools?.length || 0,
+  });
 
-  const stream = await client.chat.completions.create(params, { signal });
+  try {
+    const stream = await client.chat.completions.create(params, { signal });
 
-  let fullContent = '';
-  let toolCallsMap = {};  // index -> {id, type, function: {name, arguments}}
+    let fullContent = '';
+    let toolCallsMap = {};  // index -> {id, type, function: {name, arguments}}
+    let chunkCount = 0;
 
-  for await (const chunk of stream) {
-    const delta = chunk.choices[0]?.delta;
-    if (!delta) continue;
+    for await (const chunk of stream) {
+      chunkCount++;
+      const delta = chunk.choices[0]?.delta;
+      if (!delta) continue;
 
-    // Text delta
-    if (delta.content) {
-      fullContent += delta.content;
-      onChunk && onChunk(delta.content);
-    }
+      // Text delta
+      if (delta.content) {
+        fullContent += delta.content;
+        onChunk && onChunk(delta.content);
+      }
 
-    // Tool call deltas
-    if (delta.tool_calls) {
-      for (const tc of delta.tool_calls) {
-        const idx = tc.index;
-        if (!toolCallsMap[idx]) {
-          toolCallsMap[idx] = { id: tc.id || '', type: tc.type || 'function', function: { name: '', arguments: '' } };
+      // Tool call deltas
+      if (delta.tool_calls) {
+        for (const tc of delta.tool_calls) {
+          const idx = tc.index;
+          if (!toolCallsMap[idx]) {
+            toolCallsMap[idx] = { id: tc.id || '', type: tc.type || 'function', function: { name: '', arguments: '' } };
+          }
+          if (tc.id) toolCallsMap[idx].id = tc.id;
+          if (tc.function?.name) toolCallsMap[idx].function.name += tc.function.name;
+          if (tc.function?.arguments) toolCallsMap[idx].function.arguments += tc.function.arguments;
         }
-        if (tc.id) toolCallsMap[idx].id = tc.id;
-        if (tc.function?.name) toolCallsMap[idx].function.name += tc.function.name;
-        if (tc.function?.arguments) toolCallsMap[idx].function.arguments += tc.function.arguments;
       }
     }
+
+    const toolCalls = Object.values(toolCallsMap);
+    logger.info('LLM', 'stream.completed', {
+      providerId: providerId || 'environment',
+      model,
+      durationMs: Date.now() - startedAt,
+      chunkCount,
+      outputChars: fullContent.length,
+      toolCallCount: toolCalls.length,
+    });
+
+    onDone && onDone({
+      role: 'assistant',
+      content: fullContent,
+      toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+    });
+  } catch (err) {
+    logger.error('LLM', 'stream.failed', err, {
+      providerId: providerId || 'environment',
+      model,
+      durationMs: Date.now() - startedAt,
+      cancelled: Boolean(signal?.aborted),
+    });
+    throw err;
   }
-
-  const toolCalls = Object.values(toolCallsMap);
-
-  onDone && onDone({
-    role: 'assistant',
-    content: fullContent,
-    toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-  });
 }
 
 /**
@@ -105,7 +131,7 @@ async function complete({ providerId, model, messages, tools, options = {} }) {
     logger.tools(tools.map((t) => t.function?.name || 'unknown'));
   }
 
-  logger.debug('LLM', `complete [model: ${model}]`);
+  logger.debug('LLM', 'completion.started', { model, messageCount: messages.length });
 
   const resp = await client.chat.completions.create(params);
   const message = resp.choices[0].message;
