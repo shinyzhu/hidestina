@@ -8,8 +8,6 @@ const logger = require('../logger');
 const router = Router();
 const MAX_FILE_BYTES = 1024 * 1024;
 const MAX_FILES = 10;
-const MAX_ACTIVE_SKILL_CONTENT_LENGTH = 64_000;
-
 function normalizeRequestFiles(requestFiles) {
   const files = [];
   const rejectedFiles = [];
@@ -83,19 +81,6 @@ router.post('/:conversationId', (req, res) => {
   const enabledSkills = request.enabledSkills !== undefined
     ? request.enabledSkills
     : conversation.enabledSkills;
-  const selectedSkillIds = Array.isArray(enabledSkills) ? new Set(enabledSkills) : null;
-  const activeSkills = store.listSkills().filter((skill) => (
-    skill.enabled &&
-    skill.content &&
-    (selectedSkillIds === null || selectedSkillIds.has(skill.id))
-  ));
-  const activeSkillContentLength = activeSkills.reduce((total, skill) => total + skill.content.length, 0);
-  if (activeSkillContentLength > MAX_ACTIVE_SKILL_CONTENT_LENGTH) {
-    return res.status(400).json({
-      error: `Selected skills use too much context (${activeSkillContentLength} characters; max ${MAX_ACTIVE_SKILL_CONTENT_LENGTH}).`,
-    });
-  }
-
   const run = harnessService.startRun({
     message: request.message || '',
     files,

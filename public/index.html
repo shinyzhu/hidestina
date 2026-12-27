@@ -633,7 +633,7 @@
           aria-describedby="skill-content-hint"
           class="skill-content-editor w-full bg-[#252d3d] border border-[#30363d] rounded-xl px-3 py-2 text-xs font-mono text-gray-200 placeholder-gray-600 leading-relaxed focus:outline-none focus:border-accent transition-colors"></textarea>
         <p id="skill-content-hint" class="mt-1 text-[11px] leading-relaxed text-gray-500">
-          Markdown supported. Content is injected as a system message when this skill is enabled. Maximum 32,000 characters per skill.
+          Markdown supported. Content is loaded on demand when the skill is relevant. Maximum 32,000 characters per skill.
         </p>
       </div>
       <div class="flex gap-3 pt-2">
@@ -2405,7 +2405,6 @@ function renderSkillsList() {
         <button onclick="deleteSkill('${s.id}')" class="text-gray-500 hover:text-red-400 transition-colors opacity-0 group-hover:opacity-100" title="Delete">🗑</button>
       </div>
       ${s.description ? `<div class="text-gray-500 truncate mt-0.5">${escapeHtml(s.description)}</div>` : ''}
-      ${s.content ? '<div class="text-blue-400 mt-0.5">📄 Skill loaded</div>' : ''}
     </div>
   `).join('');
 }

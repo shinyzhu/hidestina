@@ -63,9 +63,9 @@ Click **🧠 Skills** in the sidebar → **＋** to create a skill.
 |---|---|
 | Name | Short label shown in the UI |
 | Description | Optional summary of what the skill does |
-| Content | System prompt instructions injected at the start of the conversation |
+| Content | Full system prompt instructions loaded only when the model selects the skill |
 
-Skills are injected as a `system` message before the conversation history whenever they are enabled. You can toggle individual skills on/off globally or select a specific subset per conversation using the skills dropdown next to the chat input.
+Enabled skills contribute only their name and description to the system context. The model uses the built-in `load_skill` tool to retrieve full instructions when a skill is relevant. You can toggle individual skills on/off globally or select a specific subset per conversation using the skills dropdown next to the chat input.
 
 ## Architecture
 

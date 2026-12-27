@@ -5,7 +5,12 @@ const { createHash } = require('crypto');
 const store = require('../store');
 const llmService = require('./llmService');
 const mcpService = require('./mcpService');
-const { buildMessages, resolveActiveSkills } = require('./contextService');
+const {
+  buildMessages,
+  resolveActiveSkills,
+  buildSkillLoadTool,
+  loadSkillContent,
+} = require('./contextService');
 const { evaluateToolCall } = require('./policyService');
 const logger = require('../logger');
 
@@ -162,6 +167,8 @@ async function executeRun(runId, request, conversation, files) {
         emitRunEvent(runId, { type: 'warning', message: `Tools unavailable: ${err.message}` });
       }
     }
+    const skillLoadTool = buildSkillLoadTool(activeSkills);
+    if (skillLoadTool) openaiTools.push(skillLoadTool);
 
     for (let round = 0; round < MAX_ROUNDS; round++) {
       if (signal.aborted) break;
@@ -264,9 +271,12 @@ async function executeRun(runId, request, conversation, files) {
         });
 
         let result;
-        const approved = await waitForApproval(runId, toolCall);
+        const isSkillLoad = toolCall.function.name === 'load_skill';
+        const approved = isSkillLoad ? true : await waitForApproval(runId, toolCall);
         if (!approved) {
           result = { error: 'Tool call was not approved.' };
+        } else if (isSkillLoad) {
+          result = loadSkillContent(toolCall.function.arguments, activeSkills);
         } else {
           const toolStartedAt = Date.now();
           const toolController = withTimeout(signal, MAX_TOOL_TIMEOUT_MS);

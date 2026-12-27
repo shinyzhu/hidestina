@@ -23,12 +23,12 @@ function buildMessages(conversation, files = [], skills) {
   }
 
   if (skills.length > 0) {
-    const skillContent = skills
-      .map((skill) => `## ${skill.name}\n\n${skill.content}`)
-      .join('\n\n---\n\n');
+    const skillCatalog = skills
+      .map((skill) => `- ${skill.name} (id: ${skill.id})${skill.description ? `: ${skill.description}` : ''}`)
+      .join('\n');
     messages.unshift({
       role: 'system',
-      content: `The following are skill instructions:\n\n${skillContent}`,
+      content: `The following skills are available. Their descriptions are provided below. Use the load_skill tool when a skill is relevant to the user's task, then follow the returned instructions:\n\n${skillCatalog}`,
     });
   }
 
@@ -44,4 +44,55 @@ function resolveActiveSkills(selection) {
   ));
 }
 
-module.exports = { buildMessages, resolveActiveSkills };
+function buildSkillLoadTool(skills) {
+  if (!Array.isArray(skills) || skills.length === 0) return null;
+  return {
+    type: 'function',
+    function: {
+      name: 'load_skill',
+      description: 'Load the full instructions for an enabled, relevant skill. Call this only when the skill may help with the current task.',
+      parameters: {
+        type: 'object',
+        properties: {
+          skill_id: {
+            type: 'string',
+            enum: skills.map((skill) => skill.id),
+            description: 'The id of the skill to load.',
+          },
+        },
+        required: ['skill_id'],
+        additionalProperties: false,
+      },
+    },
+  };
+}
+
+function loadSkillContent(argumentsJson, skills) {
+  let args = {};
+  try {
+    args = JSON.parse(argumentsJson || '{}');
+  } catch {
+    return { error: 'Invalid load_skill arguments.' };
+  }
+
+  const skillId = typeof args.skill_id === 'string'
+    ? args.skill_id
+    : typeof args.skillId === 'string'
+      ? args.skillId
+      : '';
+  const skill = skills.find((candidate) => candidate.id === skillId);
+  if (!skill) return { error: 'Skill not found or not enabled for this conversation.' };
+
+  return {
+    name: skill.name,
+    description: skill.description || '',
+    content: skill.content,
+  };
+}
+
+module.exports = {
+  buildMessages,
+  resolveActiveSkills,
+  buildSkillLoadTool,
+  loadSkillContent,
+};

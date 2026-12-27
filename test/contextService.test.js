@@ -3,7 +3,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const store = require('../src/store');
-const { buildMessages, resolveActiveSkills } = require('../src/services/contextService');
+const {
+  buildMessages,
+  resolveActiveSkills,
+  buildSkillLoadTool,
+  loadSkillContent,
+} = require('../src/services/contextService');
 
 test('context builder injects files into the latest message', () => {
   const messages = buildMessages(
@@ -32,4 +37,25 @@ test('skill selection only returns explicitly enabled skills', () => {
   } finally {
     store.listSkills = originalListSkills;
   }
+});
+
+test('skill context contains descriptions and not full instructions', () => {
+  const messages = buildMessages(
+    { messages: [{ role: 'user', content: 'help' }] },
+    [],
+    [{ id: 'skill-1', name: 'Review', description: 'Review code changes', content: 'SECRET FULL INSTRUCTIONS' }]
+  );
+
+  assert.match(messages[0].content, /Review/);
+  assert.match(messages[0].content, /Review code changes/);
+  assert.doesNotMatch(messages[0].content, /SECRET FULL INSTRUCTIONS/);
+
+  const tool = buildSkillLoadTool([{ id: 'skill-1', name: 'Review' }]);
+  assert.equal(tool.function.name, 'load_skill');
+  assert.deepEqual(tool.function.parameters.properties.skill_id.enum, ['skill-1']);
+
+  const loaded = loadSkillContent('{"skill_id":"skill-1"}', [
+    { id: 'skill-1', name: 'Review', description: 'Review code changes', content: 'SECRET FULL INSTRUCTIONS' },
+  ]);
+  assert.equal(loaded.content, 'SECRET FULL INSTRUCTIONS');
 });
