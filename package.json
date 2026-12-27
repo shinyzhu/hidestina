@@ -1,6 +1,6 @@
 {
 	"name": "hidestina",
-	"version": "1.3.2",
+	"version": "1.4.0",
 	"description": "A modern agentic chat UI with custom LLM providers, MCP servers and Skills.",
 	"main": "src/server.js",
 	"engines": {
