@@ -19,6 +19,7 @@ const store = require('./store');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const HOST = process.env.HOST || '127.0.0.1';
 logger.persist = (entry) => {
   try {
     store.appendLog(entry);
@@ -98,8 +99,8 @@ app.get('/{*path}', staticLimiter, (req, res) => {
 });
 
 // ── Start ─────────────────────────────────────────────────────────────────────
-app.listen(PORT, () => {
-  logger.info('SERVER', 'server.started', { url: `http://localhost:${PORT}`, version });
+app.listen(PORT, HOST, () => {
+  logger.info('SERVER', 'server.started', { url: `http://${HOST}:${PORT}`, version });
 });
 
 module.exports = app;

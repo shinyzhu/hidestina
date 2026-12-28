@@ -1,6 +1,55 @@
 'use strict';
 
+const { randomUUID } = require('crypto');
 const store = require('../store');
+
+function repairToolCallSequence(messages) {
+  const repaired = [];
+  let pending = new Map();
+
+  const addMissingResults = () => {
+    for (const [toolCallId, name] of pending) {
+      repaired.push({
+        role: 'tool',
+        tool_call_id: toolCallId,
+        name,
+        content: JSON.stringify({ error: 'The previous run stopped before this tool call completed.' }),
+      });
+    }
+    pending = new Map();
+  };
+
+  for (const message of messages) {
+    if (message.role === 'tool') {
+      const toolCallId = message.tool_call_id;
+      if (!toolCallId || !pending.has(toolCallId)) continue;
+      pending.delete(toolCallId);
+      repaired.push(message);
+      continue;
+    }
+
+    if (pending.size > 0) addMissingResults();
+    if (message.role === 'assistant' && Array.isArray(message.tool_calls)) {
+      const seenIds = new Set();
+      message.tool_calls = message.tool_calls.map((toolCall) => {
+        let id = typeof toolCall.id === 'string' ? toolCall.id : '';
+        if (!id || seenIds.has(id)) id = `call_recovered_${randomUUID().replaceAll('-', '')}`;
+        seenIds.add(id);
+        return { ...toolCall, id };
+      });
+    }
+    repaired.push(message);
+    if (message.role === 'assistant' && Array.isArray(message.tool_calls)) {
+      pending = new Map(message.tool_calls.map((toolCall) => [
+        toolCall.id,
+        toolCall.function?.name || 'unknown_tool',
+      ]).filter(([id]) => Boolean(id)));
+    }
+  }
+
+  if (pending.size > 0) addMissingResults();
+  return repaired;
+}
 
 function buildMessages(conversation, files = [], skills) {
   const messages = conversation.messages.map((message) => {
@@ -22,17 +71,19 @@ function buildMessages(conversation, files = [], skills) {
     lastMessage.content = fileBlocks + (lastMessage.content ? `\n\n${lastMessage.content}` : '');
   }
 
+  const validMessages = repairToolCallSequence(messages);
+
   if (skills.length > 0) {
     const skillCatalog = skills
       .map((skill) => `- ${skill.name} (id: ${skill.id})${skill.description ? `: ${skill.description}` : ''}`)
       .join('\n');
-    messages.unshift({
+    validMessages.unshift({
       role: 'system',
       content: `The following skills are available. Their descriptions are provided below. Use the load_skill tool when a skill is relevant to the user's task, then follow the returned instructions:\n\n${skillCatalog}`,
     });
   }
 
-  return messages;
+  return validMessages;
 }
 
 function resolveActiveSkills(selection) {
@@ -74,6 +125,9 @@ function loadSkillContent(argumentsJson, skills) {
   } catch {
     return { error: 'Invalid load_skill arguments.' };
   }
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    return { error: 'Invalid load_skill arguments.' };
+  }
 
   const skillId = typeof args.skill_id === 'string'
     ? args.skill_id
@@ -84,6 +138,7 @@ function loadSkillContent(argumentsJson, skills) {
   if (!skill) return { error: 'Skill not found or not enabled for this conversation.' };
 
   return {
+    skillId: skill.id,
     name: skill.name,
     description: skill.description || '',
     content: skill.content,

@@ -679,8 +679,10 @@
       <option value="debug">Debug</option>
     </select>
   </div>
+  <div id="run-context-summary" class="border-b border-[#30363d] px-4 py-3"></div>
   <div id="run-inspector-timeline" class="scroll-area min-h-0 flex-1 space-y-2 p-4"></div>
   <div id="run-inspector-raw" class="hidden min-h-0 flex-1 p-4">
+    <p class="mb-2 text-[10px] text-gray-500">Best effort redaction is applied to common credential fields and token patterns.</p>
     <pre class="scroll-area h-full overflow-auto whitespace-pre-wrap rounded-xl border border-[#30363d] bg-[#0f1117] p-3 text-[11px] text-gray-300"></pre>
   </div>
   <footer class="flex items-center justify-between border-t border-[#30363d] px-5 py-3">
@@ -739,7 +741,11 @@ function escapeHtml(str) {
   return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
 
+const safeMarkdownRenderer = new marked.Renderer();
+safeMarkdownRenderer.html = token => escapeHtml(typeof token === 'string' ? token : (token?.text || ''));
+
 marked.setOptions({
+  renderer: safeMarkdownRenderer,
   highlight: (code, lang) => {
     if (lang && hljs.getLanguage(lang)) {
       return hljs.highlight(code, { language: lang }).value;
@@ -752,6 +758,28 @@ marked.setOptions({
 
 function renderMarkdown(text) {
   return marked.parse(text || '');
+}
+
+function redactForInspector(value, key = '') {
+  if (/api.?key|authorization|auth.?token|password|secret|credential/i.test(key)) return '[REDACTED]';
+  if (Array.isArray(value)) return value.map(item => redactForInspector(item));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([childKey, child]) => [
+      childKey,
+      redactForInspector(child, childKey),
+    ]));
+  }
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      return JSON.stringify(redactForInspector(JSON.parse(trimmed)));
+    } catch { /* keep the original text and apply pattern redaction below */ }
+  }
+  return value
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/\b(?:sk|rk)-[A-Za-z0-9_-]{12,}\b/g, '[REDACTED_KEY]')
+    .replace(/\b(api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret)\s*([=:])\s*([^\s,;&]+)/gi, '$1$2[REDACTED]');
 }
 
 // ─── Theme ────────────────────────────────────────────────────────────────────
@@ -1411,24 +1439,6 @@ async function sendMessage() {
             if (chevron) { chevron.classList.remove('open'); }
           }
           scrollToBottom();
-        } else if (data.type === 'approval_required') {
-          runStatusLabel = 'Waiting for approval';
-          updateRunStatus(runStatusLabel);
-          const tcEl = transcriptEl.querySelector(`[data-tcid="${data.toolCall.id}"]`);
-          if (tcEl) {
-            const resultArea = tcEl.querySelector('.tool-result-area');
-            const approvalEl = document.createElement('div');
-            approvalEl.className = 'mt-2 rounded-lg border border-yellow-500/40 bg-yellow-900/20 p-2';
-            approvalEl.innerHTML = `
-              <div class="text-yellow-400 font-semibold">Approval required</div>
-              <div class="mt-1 text-[11px] text-gray-400">This ${escapeHtml(data.toolCall.risk || 'write')} operation may have external side effects.</div>
-              <div class="mt-2 flex gap-2">
-                <button type="button" class="rounded-lg bg-green-700 px-2 py-1 text-white" onclick="resolveToolApproval('${escapeHtml(data.toolCall.id)}', true)">Approve</button>
-                <button type="button" class="rounded-lg bg-red-700 px-2 py-1 text-white" onclick="resolveToolApproval('${escapeHtml(data.toolCall.id)}', false)">Reject</button>
-              </div>`;
-            resultArea.appendChild(approvalEl);
-          }
-          scrollToBottom();
         } else if (data.type === 'done') {
           runStatusLabel = 'Completed';
           updateRunStatus(runStatusLabel);
@@ -1482,19 +1492,6 @@ async function sendMessage() {
     }
 
     scrollToBottom();
-  }
-}
-
-async function resolveToolApproval(toolCallId, approved) {
-  if (!state.currentRunId) return;
-  try {
-    document.querySelectorAll(`[data-tcid="${toolCallId}"] button`).forEach(button => {
-      button.disabled = true;
-    });
-    await api('POST', `/runs/${state.currentRunId}/approvals/${encodeURIComponent(toolCallId)}`, { approved });
-    toast(approved ? 'Tool approved' : 'Tool rejected', 'info');
-  } catch (err) {
-    toast(err.message, 'error');
   }
 }
 
@@ -1562,6 +1559,29 @@ function getRunLogs() {
   return filter === 'all' ? entries : entries.filter(entry => entry.level === filter);
 }
 
+function renderRunContextSummary(run) {
+  const container = document.getElementById('run-context-summary');
+  const events = run.events || [];
+  const context = events.find(event => event.type === 'context_built');
+  const discovered = events.find(event => event.type === 'tools_discovered');
+  const loaded = events.filter(event => event.type === 'skill_loaded');
+  const skills = context?.skills || [];
+  const tools = discovered?.tools || [];
+  const skillLine = skills.length
+    ? skills.map(skill => `${escapeHtml(skill.name)}${loaded.some(item => item.skillId === skill.id) ? ' <span class="text-green-400">(loaded)</span>' : ''}`).join(', ')
+    : 'None';
+  const toolLine = tools.length
+    ? tools.map(tool => `${escapeHtml(tool.serverName)} / ${escapeHtml(tool.name)}`).join('<br>')
+    : 'None';
+  const builtinLine = discovered?.builtinTools?.length
+    ? `<div class="mt-1 text-[11px] text-gray-400">Built in: ${discovered.builtinTools.map(escapeHtml).join(', ')}</div>`
+    : '';
+  container.innerHTML = `
+    <div class="text-[10px] font-semibold uppercase tracking-wide text-gray-500">Agent context</div>
+    <div class="mt-1 text-[11px] leading-relaxed text-gray-300"><span class="text-gray-500">Skills:</span> ${skillLine}</div>
+    <div class="mt-1 text-[11px] leading-relaxed text-gray-300"><span class="text-gray-500">Tools offered:</span><br>${toolLine}${builtinLine}</div>`;
+}
+
 function renderRunInspector() {
   const { run } = state.runInspector;
   if (!run) return;
@@ -1577,7 +1597,6 @@ function renderRunInspector() {
   statusEl.className = `rounded-full px-2 py-0.5 text-[10px] font-semibold ${
     run.status === 'completed' ? 'bg-green-900/40 text-green-300' :
     run.status === 'failed' ? 'bg-red-900/40 text-red-300' :
-    run.status === 'waiting_approval' ? 'bg-yellow-900/40 text-yellow-300' :
     'bg-[#252d3d] text-gray-400'
   }`;
   document.getElementById('run-inspector-subtitle').textContent = `Run ${run.id.slice(0, 8)} · ${new Date(run.createdAt).toLocaleString()}`;
@@ -1587,10 +1606,11 @@ function renderRunInspector() {
   document.getElementById('run-stat-rounds').textContent = String(llmRounds);
   document.getElementById('run-stat-tools').textContent = `${toolCalls - toolFailures} / ${toolCalls}`;
   document.getElementById('run-inspector-request-id').textContent = run.requestId ? `request: ${run.requestId}` : '';
+  renderRunContextSummary(run);
   renderRunTimeline();
   document.querySelector('#run-inspector-raw pre').textContent = JSON.stringify({
-    run,
-    logs: getRunLogs(),
+    run: redactForInspector(run),
+    logs: redactForInspector(getRunLogs()),
   }, null, 2);
 }
 
@@ -1617,7 +1637,7 @@ function renderRunTimeline() {
           <span class="text-gray-600">· ${escapeHtml(log.component || '')}</span>
           ${log.durationMs !== undefined ? `<span class="float-right text-gray-500">${escapeHtml(formatDurationMs(log.durationMs))}</span>` : ''}
         </summary>
-        <pre class="overflow-x-auto border-t border-[#30363d] px-3 py-2 text-[11px] leading-relaxed text-gray-400">${escapeHtml(JSON.stringify(log, null, 2))}</pre>
+        <pre class="overflow-x-auto border-t border-[#30363d] px-3 py-2 text-[11px] leading-relaxed text-gray-400">${escapeHtml(JSON.stringify(redactForInspector(log), null, 2))}</pre>
       </details>`;
   }).join('');
 }
@@ -1641,13 +1661,16 @@ document.getElementById('run-log-filter').addEventListener('change', event => {
   state.runInspector.filter = event.target.value;
   renderRunTimeline();
   document.querySelector('#run-inspector-raw pre').textContent = JSON.stringify({
-    run: state.runInspector.run,
-    logs: getRunLogs(),
+    run: redactForInspector(state.runInspector.run),
+    logs: redactForInspector(getRunLogs()),
   }, null, 2);
 });
 
 document.getElementById('run-inspector-copy').addEventListener('click', async () => {
-  const raw = JSON.stringify({ run: state.runInspector.run, logs: getRunLogs() }, null, 2);
+  const raw = JSON.stringify({
+    run: redactForInspector(state.runInspector.run),
+    logs: redactForInspector(getRunLogs()),
+  }, null, 2);
   try {
     await navigator.clipboard.writeText(raw);
     toast('Run diagnostics copied', 'success');

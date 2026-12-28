@@ -1,6 +1,7 @@
 'use strict';
 
 const OpenAI = require('openai');
+const { randomUUID } = require('crypto');
 const store = require('../store');
 const logger = require('../logger');
 
@@ -93,7 +94,13 @@ async function streamCompletion({ providerId, model, messages, tools, options = 
       }
     }
 
-    const toolCalls = Object.values(toolCallsMap);
+    const seenToolCallIds = new Set();
+    const toolCalls = Object.values(toolCallsMap).map((toolCall) => {
+      let id = typeof toolCall.id === 'string' ? toolCall.id : '';
+      if (!id || seenToolCallIds.has(id)) id = `call_${randomUUID().replaceAll('-', '')}`;
+      seenToolCallIds.add(id);
+      return { ...toolCall, id };
+    });
     logger.info('LLM', 'stream.completed', {
       providerId: providerId || 'environment',
       model,

@@ -11,14 +11,11 @@ const {
   buildSkillLoadTool,
   loadSkillContent,
 } = require('./contextService');
-const { evaluateToolCall } = require('./policyService');
 const logger = require('../logger');
 
 const MAX_ROUNDS = 10;
 const MAX_TOOL_TIMEOUT_MS = 60 * 1000;
-const APPROVAL_TIMEOUT_MS = 5 * 60 * 1000;
 const activeRuns = new Map();
-const pendingApprovals = new Map();
 const runEvents = new EventEmitter();
 runEvents.setMaxListeners(1000);
 
@@ -68,64 +65,6 @@ function withTimeout(parentSignal, timeoutMs) {
   return controller;
 }
 
-async function waitForApproval(runId, toolCall) {
-  const approval = evaluateToolCall(toolCall.function.name);
-  logger.info('POLICY', 'tool.policy.evaluated', {
-    runId,
-    toolCallId: toolCall.id,
-    toolName: toolCall.function.name,
-    risk: approval.risk,
-    requiresApproval: approval.requiresApproval,
-    reason: approval.reason,
-  });
-  if (!approval.requiresApproval) return true;
-
-  const approvalStartedAt = Date.now();
-  store.updateRun(runId, { status: 'waiting_approval' });
-  emitRunEvent(runId, {
-    type: 'approval_required',
-    toolCall: {
-      id: toolCall.id,
-      name: toolCall.function.name,
-      arguments: toolCall.function.arguments,
-      risk: approval.risk,
-    },
-  });
-
-  const decision = await new Promise((resolve) => {
-    const timeout = setTimeout(() => {
-      pendingApprovals.delete(toolCall.id);
-      resolve(false);
-    }, APPROVAL_TIMEOUT_MS);
-    pendingApprovals.set(toolCall.id, { runId, resolve, timeout });
-  });
-
-  if (store.getRun(runId)?.status === 'waiting_approval') {
-    store.updateRun(runId, { status: 'running' });
-  }
-  emitRunEvent(runId, {
-    type: 'approval_resolved',
-    toolCallId: toolCall.id,
-    approved: decision,
-  });
-  logger.info('POLICY', 'tool.approval.resolved', {
-    runId,
-    toolCallId: toolCall.id,
-    approved: decision,
-    durationMs: Date.now() - approvalStartedAt,
-  });
-  return decision;
-}
-
-function resolveApproval(runId, toolCallId, approved) {
-  const pending = pendingApprovals.get(toolCallId);
-  if (!pending || pending.runId !== runId) return null;
-  clearTimeout(pending.timeout);
-  pendingApprovals.delete(toolCallId);
-  pending.resolve(Boolean(approved));
-  return store.getRun(pending.runId);
-}
-
 async function executeRun(runId, request, conversation, files) {
   const active = activeRuns.get(runId);
   if (!active) return;
@@ -153,6 +92,11 @@ async function executeRun(runId, request, conversation, files) {
       skillCount: activeSkills.length,
       fileCount: files.length,
     });
+    emitRunEvent(runId, {
+      type: 'context_built',
+      skills: activeSkills.map((skill) => ({ id: skill.id, name: skill.name })),
+      fileCount: files.length,
+    });
 
     let openaiTools = [];
     let toolToServer = {};
@@ -167,6 +111,15 @@ async function executeRun(runId, request, conversation, files) {
         emitRunEvent(runId, { type: 'warning', message: `Tools unavailable: ${err.message}` });
       }
     }
+    emitRunEvent(runId, {
+      type: 'tools_discovered',
+      tools: Object.entries(toolToServer).map(([alias, tool]) => ({
+        alias,
+        name: tool.toolName,
+        serverName: tool.serverName,
+      })),
+      builtinTools: activeSkills.length > 0 ? ['load_skill'] : [],
+    });
     const skillLoadTool = buildSkillLoadTool(activeSkills);
     if (skillLoadTool) openaiTools.push(skillLoadTool);
 
@@ -272,11 +225,15 @@ async function executeRun(runId, request, conversation, files) {
 
         let result;
         const isSkillLoad = toolCall.function.name === 'load_skill';
-        const approved = isSkillLoad ? true : await waitForApproval(runId, toolCall);
-        if (!approved) {
-          result = { error: 'Tool call was not approved.' };
-        } else if (isSkillLoad) {
+        if (isSkillLoad) {
           result = loadSkillContent(toolCall.function.arguments, activeSkills);
+          if (!result.error) {
+            emitRunEvent(runId, {
+              type: 'skill_loaded',
+              skillId: result.skillId,
+              skillName: result.name,
+            });
+          }
         } else {
           const toolStartedAt = Date.now();
           const toolController = withTimeout(signal, MAX_TOOL_TIMEOUT_MS);
@@ -405,13 +362,6 @@ function cancelRun(runId) {
     store.updateRun(runId, { status: 'cancelled', completedAt: new Date().toISOString() });
     emitRunEvent(runId, { type: 'cancelled' });
   }
-  for (const [toolCallId, pending] of pendingApprovals) {
-    if (pending.runId === runId) {
-      clearTimeout(pending.timeout);
-      pendingApprovals.delete(toolCallId);
-      pending.resolve(false);
-    }
-  }
   return store.getRun(runId);
 }
 
@@ -434,6 +384,5 @@ module.exports = {
   startRun,
   subscribe,
   cancelRun,
-  resolveApproval,
   recoverInterruptedRuns,
 };

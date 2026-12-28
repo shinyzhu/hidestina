@@ -55,6 +55,7 @@ router.patch('/:id', (req, res) => {
   }
 
   const updates = { ...(req.body || {}) };
+  delete updates.toolApproval;
   if (Object.prototype.hasOwnProperty.call(updates, 'headers')) {
     try {
       updates.headers = sanitizeHeaders(updates.headers);
@@ -63,7 +64,11 @@ router.patch('/:id', (req, res) => {
     }
   }
 
-  mcpService.disconnectClient(req.params.id);
+  if (['url', 'authToken', 'headers', 'enabled'].some((field) => (
+    Object.prototype.hasOwnProperty.call(updates, field)
+  ))) {
+    mcpService.disconnectClient(req.params.id);
+  }
   const updated = store.updateMCPServer(req.params.id, updates);
   if (!updated) return res.status(404).json({ error: 'Not found' });
   res.status(200).json(updated);

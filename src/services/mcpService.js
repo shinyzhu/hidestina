@@ -261,7 +261,11 @@ async function getAllEnabledTools(serverIds, { signal } = {}) {
     const { server, tools } = result.value;
     for (const [toolIndex, tool] of tools.entries()) {
       const qualifiedName = buildQualifiedToolName(server, tool, toolIndex, usedToolNames);
-      toolToServer[qualifiedName] = { serverId: server.id, toolName: tool.name };
+      toolToServer[qualifiedName] = {
+        serverId: server.id,
+        toolName: tool.name,
+        serverName: server.name,
+      };
       openaiTools.push({
         type: 'function',
         function: {

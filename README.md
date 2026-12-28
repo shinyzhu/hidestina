@@ -10,7 +10,7 @@ A modern, beautiful Express chat application for conversing with **custom LLMs**
 - 🧠 **Skills** — define reusable system prompt instructions and selectively enable them per conversation
 - ⚡ **Streaming responses** — real-time token streaming with an agentic tool-call loop
 - 📎 **Text file attachments** — attach up to 10 files per message, 1 MB per file
-- 🛡️ **Harness runtime** — persisted run events, resumable streams, tool approval, timeout and explicit cancellation
+- 🛡️ **Harness runtime** — persisted run events, resumable streams, tool timeouts and explicit cancellation
 - 🌙 **Dark / light mode** — toggle with one click
 - 📱 **Responsive** — works on desktop and mobile
 
@@ -28,6 +28,9 @@ npm start
 ```
 
 Then open **http://localhost:3000** in your browser.
+
+The server listens on `127.0.0.1` by default. To make it reachable from other
+devices on your network, set `HOST=0.0.0.0` explicitly before starting it.
 
 ## Configuration
 
@@ -54,6 +57,8 @@ Click **🔧 MCP** in the sidebar → **＋** to add an MCP server.
 
 MCP servers must expose a Streamable HTTP or SSE endpoint.
 Click the **⟳** icon next to a server to discover its tools.
+Tools run automatically as part of the agent loop. Only connect MCP servers
+whose tools you are comfortable letting the model call.
 
 ### Skills
 
@@ -76,7 +81,7 @@ HiDestina/
 │   ├── store.js               # SQLite-backed transactional store
 │   ├── routes/
 │   │   ├── chat.js            # Streaming chat + agentic tool loop
-│   │   ├── runs.js            # Run inspection, approval, and cancellation
+│   │   ├── runs.js            # Run inspection and cancellation
 │   │   ├── conversations.js   # Conversation CRUD
 │   │   ├── llm.js             # LLM provider CRUD
 │   │   ├── mcp.js             # MCP server CRUD + tool refresh
@@ -85,7 +90,6 @@ HiDestina/
 │       ├── contextService.js  # Conversation and Skill context builder
 │       ├── harnessService.js  # Run lifecycle, event store, and tool policy orchestration
 │       ├── llmService.js      # OpenAI-compatible streaming
-│       ├── policyService.js   # Tool risk classification
 │       └── mcpService.js      # MCP client (Streamable HTTP / SSE)
 ├── public/
 │   └── index.html             # Single-page chat UI
@@ -100,13 +104,15 @@ HiDestina/
 npm run dev   # auto-restarts on file changes (uses node --watch)
 ```
 
-See [LOGGING.md](./LOGGING.md) for structured log, trace, and run diagnostic
-configuration.
+Logs use structured events and are stored in SQLite with run and request IDs.
+Set `LOG_LEVEL` and `LOG_FORMAT` to adjust console output (`debug`, `info`,
+`warn`, or `error`; `pretty` or `json`).
 
 Completed assistant replies include a **View run** control that opens the Run
 Inspector. It provides a compact status overview, ordered event timeline, level
-filtering, and copyable raw JSON. Active runs can also be inspected while they
-are streaming.
+filtering, a summary of available and loaded skills and offered tools, and
+copyable redacted diagnostics. Active runs can also be inspected while they are
+streaming.
 
 Application data is stored in `data/hidestina.db`. On first startup, an
 existing `data/store.json` is imported transactionally and left in place as a
@@ -115,7 +121,7 @@ recovery backup. Set `HIDESTINA_DB_PATH` to use a different database location.
 ## Harness API
 
 Each chat request creates a persisted run. Stream events include `run_started`,
-`delta`, `tool_call`, `approval_required`, `tool_result`, `done`, `error`, and
+`delta`, `tool_call`, `tool_result`, `done`, `error`, and
 `cancelled`.
 
 Useful endpoints:
@@ -124,11 +130,9 @@ Useful endpoints:
 GET  /api/runs
 GET  /api/runs/:id
 POST /api/runs/:id/cancel
-POST /api/runs/:id/approvals/:toolCallId
 GET  /api/chat/runs/:runId?after=SEQUENCE
 ```
 
 The final endpoint replays persisted events after the supplied sequence and
 continues subscribing while the run is active. Disconnecting the SSE client
 does not stop a run; call the cancellation endpoint for an intentional stop.
-Tool names classified as write operations require an explicit approval.
